@@ -169,8 +169,10 @@ class Missile:
                 self.seeker.active = True
                 self._seeker_fail_frames = 0
             elif not fcr_lock_active:
-                # FCR illumination lost — start coasting toward last known position,
-                # but don't go BLIND instantly; give it a short grace period.
+                # FCR illumination interrupted — coast for up to SEEKER_BLIND_GRACE
+                # frames before declaring BLIND.  This prevents a single missed
+                # radar update (e.g. target momentarily outside FCR beam during
+                # slew) from aborting the engagement.
                 self._seeker_fail_frames += 1
                 if self._seeker_fail_frames > self.SEEKER_BLIND_GRACE:
                     self.state = "BLIND"
@@ -187,6 +189,8 @@ class Missile:
             snr = self.seeker.compute_snr(dist, eff_rcs * att_f, extra_jammer_noise_w)
             self.seeker_snr_db = snr
             if not self.seeker.has_lock():
+                # Seeker SNR below threshold — allow SEEKER_BLIND_GRACE frames
+                # of coasting (last known heading) before going BLIND.
                 self._seeker_fail_frames += 1
                 if self._seeker_fail_frames > self.SEEKER_BLIND_GRACE:
                     self.state = "BLIND"
