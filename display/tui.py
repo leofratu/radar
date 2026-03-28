@@ -462,7 +462,8 @@ class CursesTUI:
                 oy + 3,
                 ox + 2,
                 f"AZ: {fcr.get('current_az_deg', 0):.1f}°  "
-                f"EL: {fcr.get('current_el_deg', 0):.1f}°",
+                f"EL: {fcr.get('current_el_deg', 0):.1f}°  "
+                f"SLEW: {120:.0f}°/s",
                 self.c(2),
             )
             self._put(w, oy + 5, ox + 2, "NO TARGET DESIGNATED", self.c(2))
