@@ -226,10 +226,16 @@ class RadarSimulation:
 
         for target in self.tm.get_all_targets():
             rel = target.get_relative_position(0, 0, 0)
+            # Gate 1: unambiguous range (PRF limit)
             if rel["range_m"] > self.radar.transmitter.unambiguous_range_m:
                 continue
+            # Gate 2: radio horizon
             if rel["range_m"] > horizon_range_m(self.radar.location_alt_m, target.z_m):
                 continue
+            # Gate 3: target must be airborne (above ground clutter floor)
+            if target.z_m < 30.0:
+                continue
+            # Gate 4: azimuth beam gate — half-beamwidth either side of boresight
             az_diff = abs(
                 (rel["bearing_deg"] - self.radar.current_azimuth_deg + 180) % 360 - 180
             )
