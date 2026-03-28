@@ -107,7 +107,9 @@ class Missile:
         self.closing_vel_ms = 0.0
         self.seeker_snr_db = -99.0
         self._seeker_fail_frames: int = 0
-        # Boost steering direction — set on first update from launch-point LOS to target
+        # Unit vector from launcher to target at launch — used during boost phase
+        # so the high-thrust motor accelerates the missile in the right direction
+        # before PN guidance takes over.  Set on first update() call.
         self._boost_dir: Optional[Tuple[float, float, float]] = None
 
     def speed(self) -> float:
