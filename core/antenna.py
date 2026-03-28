@@ -81,8 +81,13 @@ class Antenna:
 
     @classmethod
     def type84_search(cls) -> "Antenna":
+        # UK Type 84 — also a 2D search radar with a fan beam
         return cls(
-            gain_db=33.0, beamwidth_az_deg=3.5, beamwidth_el_deg=3.5, rotation_rpm=5.0
+            gain_db=33.0,
+            beamwidth_az_deg=3.5,
+            beamwidth_el_deg=25.0,
+            tilt_deg=6.0,
+            rotation_rpm=5.0,
         )
 
     @classmethod
