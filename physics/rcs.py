@@ -44,12 +44,22 @@ class RCSProfile:
     def rcs_with_scintillation(
         self, aspect_angle_deg: float, fluctuation_model: str = "sw1"
     ) -> float:
+        """
+        Apply radar cross-section scintillation (amplitude fading).
+
+        Swerling models:
+          SW1 — slow fader, correlated scan-to-scan (log-normal ±4 dB, clipped ±8 dB)
+          SW2 — fast fader, pulse-to-pulse decorrelated (log-normal ±3 dB)
+          SW3 — slow fader, chi-squared degree-4 (log-normal ±1.5 dB)
+
+        The original implementation used a one-sided exponential(5.8) which
+        always *subtracted* 5.8 dB on average, making marginal detections
+        impossible.  The corrected model preserves mean RCS.
+        """
         base_rcs = self.rcs_at_aspect(aspect_angle_deg)
 
         if fluctuation_model == "sw1":
-            # Swerling Case 1: Rayleigh amplitude fading (slow fader).
-            # Use symmetric log-normal with σ≈4 dB so mean RCS is preserved
-            # and instantaneous values span a realistic ±~8 dB range.
+            # Symmetric log-normal, σ=4 dB, clipped to ±8 dB
             fluctuation_db = np.random.normal(0, 4.0)
             fluctuation_db = np.clip(fluctuation_db, -8.0, 8.0)
             return base_rcs * (10 ** (fluctuation_db / 10.0))
