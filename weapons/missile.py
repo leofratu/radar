@@ -256,7 +256,15 @@ class Missile:
                 ay = pursuit_ay - dot * vhat_y
                 az_cmd = pursuit_az - dot * vhat_z
             else:
-                # PN lateral acceleration command: a = N * Vc * ωLOS_hat
+                # True Proportional Navigation:
+                #   a_cmd = N * Vc * ω_LOS
+                # where:
+                #   N    = navigation ratio (dimensionless, typically 3-5)
+                #   Vc   = closing speed (m/s)  — floored to 100 m/s to prevent
+                #          near-zero commands during slow approach phase
+                #   ω_LOS = LOS rotation rate vector (rad/s)
+                #          = (r × v_rel) / |r|²  (cross-product form)
+                # The command direction is perpendicular to LOS in the ω plane.
                 closing_speed = max(abs(sv), 100.0)
                 ax = self.NAV_RATIO * closing_speed * (wy * lz - wz * ly)
                 ay = self.NAV_RATIO * closing_speed * (wz * lx - wx * lz)
