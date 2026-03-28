@@ -234,20 +234,21 @@ class Missile:
             lx = dx / sd
             ly = dy / sd
             lz = dz / sd
-            # LOS rotation rate (omega)
+            # LOS rotation rate (omega) = (r × v_rel) / |r|²
             wx = (dy * dvz - dz * dvy) / sd**2
             wy = (dz * dvx - dx * dvz) / sd**2
             wz = (dx * dvy - dy * dvx) / sd**2
             omega = math.sqrt(wx**2 + wy**2 + wz**2)
 
             if self.flight_time_s < 2.0 or spd < 200.0:
-                # Pure pursuit phase: steer directly toward target.
-                # This ensures the missile is pointing at the threat before
-                # PN kicks in (PN needs non-zero LOS rotation rate to work).
+                # Pure-pursuit phase (first 2s or below 200 m/s airspeed).
+                # Steer lateral acceleration directly toward target.
+                # PN requires non-zero omega; at low speed omega ≈ 0 so PN
+                # commands are negligible — pure pursuit bridges that gap.
                 pursuit_ax = lx * self.MAX_G * 9.81
                 pursuit_ay = ly * self.MAX_G * 9.81
                 pursuit_az = lz * self.MAX_G * 9.81
-                # Remove component along velocity (can't accelerate backward)
+                # Project out the component along velocity (no reverse thrust)
                 vhat_x = self.vx_ms / spd
                 vhat_y = self.vy_ms / spd
                 vhat_z = self.vz_ms / spd
