@@ -75,6 +75,22 @@ class TrackingRadar:
         self.lock_snr_db = 0.0
         self._poor_snr_frames = 0
 
+    def tracker_state(self) -> dict:
+        """Return α-β filter internals for diagnostics / display."""
+        return {
+            "az_filtered_deg": self._az_filtered,
+            "el_filtered_deg": self._el_filtered,
+            "az_rate_deg_s": self._az_rate,
+            "el_rate_deg_s": self._el_rate,
+            "poor_snr_frames": self._poor_snr_frames,
+        }
+
+    def break_lock(self):
+        self.tracking_target_id = None
+        self.lock_quality = 0.0
+        self.lock_snr_db = 0.0
+        self._poor_snr_frames = 0
+
     # ── Main tracking update ──────────────────────────────────
     def update_track(
         self,
