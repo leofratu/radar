@@ -319,6 +319,8 @@ class Missile:
             self.y_m += self.vy_ms * sub_dt
             self.z_m += self.vz_ms * sub_dt
 
+            # Ground impact check — suppressed for first 2s so the boost phase
+            # can build speed before gravity has a chance to pull z below 0.
             if self.z_m < 0 and self.flight_time_s > 2.0:
                 self.z_m = 0.0
                 self.state = "MISSED"
