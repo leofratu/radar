@@ -76,11 +76,14 @@ class Missile:
     Guidance states: SARH -> PITBULL -> COAST (or BLIND/DETONATED/MISSED)
     """
 
+    # Two-stage solid-rocket motor
+    # Stage 1 (boost, 0–3s):   200 kN — rapid off-rail acceleration, sets intercept heading
+    # Stage 2 (sustain, 3–22s): 120 kN — maintains ~Mach 3-4 across the engagement
     MASS_KG = 600.0
-    THRUST_N = 120_000.0  # high boost thrust (2-stage: ~200kN boost, 60kN sustain)
-    BURN_TIME_S = 22.0  # ~22s total motor burn (boost + sustain)
-    BOOST_THRUST_N = 200_000.0  # first 3s boost phase
+    BOOST_THRUST_N = 200_000.0
     BOOST_TIME_S = 3.0
+    THRUST_N = 120_000.0
+    BURN_TIME_S = 22.0
     DRAG_COEFF = 0.30
     BODY_AREA_M2 = 0.10
     MAX_G = 35.0
