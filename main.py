@@ -93,14 +93,20 @@ class RadarSimulation:
         self._setup_demo()
 
     def _setup_demo(self):
+        """
+        Spawn a representative startup scenario:
+          - Tu-95 Bear bomber at long range (near FCR engagement limit)
+          - MiG-21 Fishbed at medium range (reliable detection and engagement)
+          - MiG-25 Foxbat at high altitude (high-SNR track)
+          - F-117 stealth infiltrator (intentionally invisible — challenge target)
+        All positions chosen to be within the AN/FPS-20 detection envelope.
+        """
         for _ in range(2):
             self.weather.spawn_random_storm()
         self.tm.spawn_at_position("tu95", 150, 45, 35000, 225, 420)
-        self.tm.spawn_at_position(
-            "mig21", 70, 120, 28000, 300, 480
-        )  # within 82NM max rng
+        self.tm.spawn_at_position("mig21", 70, 120, 28000, 300, 480)
         self.tm.spawn_at_position("mig25", 100, 270, 45000, 90, 550)
-        # F-117 is intentionally stealthy — very hard to detect
+        self.tm.spawn_at_position("f117", 85, 200, 25000, 20, 450)
 
     def update(self, real_dt: float):
         dt = real_dt * self.time_scale
