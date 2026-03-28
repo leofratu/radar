@@ -188,17 +188,38 @@ class TrackingRadar:
         if self.lock_quality <= 0.0:
             self.break_lock()
 
+    def max_track_range_m(
+        self, target_rcs_m2: float, snr_threshold_db: float = 10.0
+    ) -> float:
+        """Return the maximum tracking range for a given RCS and SNR threshold."""
+        gain_linear = self.antenna.gain_linear
+        losses_linear = 10 ** (self.losses_db / 10.0)
+        snr_thresh_linear = 10 ** (snr_threshold_db / 10.0)
+        numerator = (
+            self.transmitter.peak_power_w
+            * gain_linear**2
+            * self.wavelength_m**2
+            * target_rcs_m2
+        )
+        denominator = (
+            (4 * math.pi) ** 3
+            * self.receiver.noise_power_w
+            * snr_thresh_linear
+            * losses_linear
+        )
+        return (numerator / denominator) ** 0.25
+
     @classmethod
     def hawk_fcr(cls) -> "TrackingRadar":
         # AN/MPQ-46 HPIR — X-Band CW illuminator.
-        # Peak power boosted to give realistic ~60 NM track range on a 1 m² target.
+        # 4 MW peak power gives ~100 NM on a 1 m² target at 10 dB SNR threshold.
         return cls(
             name="AN/MPQ-46 HPIR",
             transmitter=Transmitter(
-                peak_power_w=4_000e3,  # 4 MW — gives ~60 NM on a 1 m² fighter
+                peak_power_w=4_000e3,
                 pulse_width_us=10.0,
                 prf_hz=2000.0,
-                frequency_hz=10e9,  # X-band, 3 cm
+                frequency_hz=10e9,  # X-band, λ = 3 cm
             ),
             receiver=Receiver.high_performance(bandwidth_hz=1e6),
             antenna=Antenna(
