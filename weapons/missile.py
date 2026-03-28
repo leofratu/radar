@@ -199,20 +199,23 @@ class Missile:
             else:
                 self._seeker_fail_frames = 0
 
-        # ── Missed check: only if we are diverging AND already passed CPA ────
-        # CPA (closest-point-of-approach) is when closing_vel flips negative.
-        # Only call MISSED if we've been flying > 3s (to avoid launch transients)
-        # and dist is increasing AND we're far outside lethal radius.
+        # ── Missed check ──────────────────────────────────────────────────────
+        # Declare MISSED only when:
+        #   1. Missile has been flying > 3s (ignore launch-phase transients)
+        #   2. Closing velocity is clearly negative (missile is diverging from tgt)
+        #   3. Distance is well outside the lethal radius (not just a glancing pass)
+        # Previous code used closing_vel < -200 from t=2s, which fired immediately
+        # because the stationary missile had target velocity fully subtracted.
         if (
             self.flight_time_s > 3.0
-            and closing_vel < -50.0  # clearly diverging
-            and dist > self.PK_RADIUS_M * 3  # well outside kill zone
+            and closing_vel < -50.0  # clearly diverging (not marginal)
+            and dist > self.PK_RADIUS_M * 3  # well outside 300 m kill zone
         ):
             self.state = "MISSED"
             return
 
-        # ── Max flight time / range safety destruct ───────────────────────
-        if self.flight_time_s > 120.0:  # 2-minute max flight
+        # ── Safety destruct (max flight time) ─────────────────────────────────
+        if self.flight_time_s > 120.0:
             self.state = "MISSED"
             return
 
