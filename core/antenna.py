@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Tuple, Optional
+from typing import Tuple
 import numpy as np
 
 
@@ -17,8 +17,6 @@ class Antenna:
         self.sweep_period_sec = (
             60.0 / self.rotation_rpm if self.rotation_rpm > 0 else 0.0
         )
-        effective_aperture = (299792458.0**2 * self.gain_linear) / (4 * np.pi * 1e9**2)
-
     def gain_at_angle(
         self, angle_off_boresight_deg: float, elevation_angle_deg: float = 0.0
     ) -> float:
