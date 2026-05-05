@@ -6,7 +6,7 @@ Handles chaff decoys, noise jammers, and anti-radiation missile (ARM) seekers.
 import math
 import random
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional
+from typing import List, Dict
 
 SPEED_OF_LIGHT = 299792458.0
 BOLTZMANN_K = 1.380649e-23
