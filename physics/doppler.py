@@ -1,4 +1,4 @@
-from typing import Tuple, Optional
+from typing import Tuple
 import numpy as np
 
 SPEED_OF_LIGHT = 299792458.0
@@ -102,7 +102,6 @@ class DopplerFilter:
         self.filter_bandwidth = prf_hz / num_filters
 
     def get_velocity_bin(self, radial_velocity_ms: float) -> int:
-        blind_vel = self.wavelength_m * self.prf_hz / 2.0
         max_doppler = self.prf_hz / 2.0
 
         doppler = doppler_shift_hz(
