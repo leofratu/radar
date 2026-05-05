@@ -1,7 +1,6 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, List, Dict
 import numpy as np
-import time
 
 from .transmitter import Transmitter
 from .receiver import Receiver
@@ -126,7 +125,6 @@ class Radar:
         return detected, snr_db, received_power, gain
 
     def horizon_range_m(self, target_alt_m: float) -> float:
-        total_alt_m = target_alt_m + self.location_alt_m
         range_m = 4.12 * (
             1000 * np.sqrt(self.location_alt_m) + 1000 * np.sqrt(target_alt_m)
         )
