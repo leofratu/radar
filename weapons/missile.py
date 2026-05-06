@@ -6,12 +6,111 @@ Complete missile module:
 """
 
 import math
-import random
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
+from core.types import Position3, Vector3
 
 SPEED_OF_LIGHT = 299792458.0
 BOLTZMANN_K = 1.380649e-23
+
+
+@dataclass(frozen=True)
+class MissileVariant:
+    name: str
+    display_name: str
+    mass_kg: float
+    boost_thrust_n: float
+    boost_time_s: float
+    sustain_thrust_n: float
+    burn_time_s: float
+    max_g: float
+    nav_ratio: float
+    fuze_range_m: float
+    pk_radius_m: float
+    min_launch_range_m: float
+    max_launch_range_m: float
+    max_launch_altitude_m: float
+    seeker_freq_hz: float
+    seeker_power_w: float
+    seeker_gain_db: float
+    seeker_bandwidth_hz: float
+    seeker_fov_deg: float
+    pitbull_range_m: float
+    lock_threshold_db: float
+
+
+MISSILE_VARIANTS: Dict[str, MissileVariant] = {
+    "hawk": MissileVariant(
+        name="hawk",
+        display_name="MIM-23 HAWK",
+        mass_kg=600.0,
+        boost_thrust_n=200_000.0,
+        boost_time_s=3.0,
+        sustain_thrust_n=120_000.0,
+        burn_time_s=22.0,
+        max_g=35.0,
+        nav_ratio=4.0,
+        fuze_range_m=35.0,
+        pk_radius_m=100.0,
+        min_launch_range_m=1_000.0,
+        max_launch_range_m=85_000.0,
+        max_launch_altitude_m=20_000.0,
+        seeker_freq_hz=15.0e9,
+        seeker_power_w=10_000.0,
+        seeker_gain_db=35.0,
+        seeker_bandwidth_hz=2.0e6,
+        seeker_fov_deg=35.0,
+        pitbull_range_m=15_000.0,
+        lock_threshold_db=10.0,
+    ),
+    "hawk-pip3": MissileVariant(
+        name="hawk-pip3",
+        display_name="MIM-23K PIP III",
+        mass_kg=620.0,
+        boost_thrust_n=215_000.0,
+        boost_time_s=3.2,
+        sustain_thrust_n=130_000.0,
+        burn_time_s=24.0,
+        max_g=38.0,
+        nav_ratio=4.4,
+        fuze_range_m=38.0,
+        pk_radius_m=115.0,
+        min_launch_range_m=1_000.0,
+        max_launch_range_m=95_000.0,
+        max_launch_altitude_m=21_500.0,
+        seeker_freq_hz=15.0e9,
+        seeker_power_w=14_000.0,
+        seeker_gain_db=37.0,
+        seeker_bandwidth_hz=2.0e6,
+        seeker_fov_deg=40.0,
+        pitbull_range_m=18_000.0,
+        lock_threshold_db=9.0,
+    ),
+    "erint": MissileVariant(
+        name="erint",
+        display_name="ERINT LIGHT",
+        mass_kg=320.0,
+        boost_thrust_n=180_000.0,
+        boost_time_s=2.0,
+        sustain_thrust_n=70_000.0,
+        burn_time_s=14.0,
+        max_g=55.0,
+        nav_ratio=5.0,
+        fuze_range_m=18.0,
+        pk_radius_m=55.0,
+        min_launch_range_m=700.0,
+        max_launch_range_m=45_000.0,
+        max_launch_altitude_m=18_000.0,
+        seeker_freq_hz=18.0e9,
+        seeker_power_w=7_500.0,
+        seeker_gain_db=34.0,
+        seeker_bandwidth_hz=3.0e6,
+        seeker_fov_deg=50.0,
+        pitbull_range_m=12_000.0,
+        lock_threshold_db=8.0,
+    ),
+}
 
 
 # ──────────────────────────────────────────────────────────────
@@ -31,17 +130,24 @@ class ARHSeeker:
     LOSSES_DB = 4.0
     PITBULL_RANGE_M = 15_000.0
     LOCK_THRESHOLD_DB = 10.0
+    FIELD_OF_VIEW_DEG = 35.0
 
-    def __init__(self):
-        self.wavelength_m = SPEED_OF_LIGHT / self.FREQ_HZ
-        self.gain_linear = 10 ** (self.GAIN_DB / 10.0)
+    def __init__(self, variant: MissileVariant):
+        self.variant = variant
+        self.freq_hz = variant.seeker_freq_hz
+        self.peak_power_w = variant.seeker_power_w
+        self.gain_db = variant.seeker_gain_db
+        self.bandwidth_hz = variant.seeker_bandwidth_hz
+        self.fov_deg = variant.seeker_fov_deg
+        self.lock_threshold_db = variant.lock_threshold_db
+        self.wavelength_m = SPEED_OF_LIGHT / self.freq_hz
+        self.gain_linear = 10 ** (self.gain_db / 10.0)
         self.losses_linear = 10 ** (self.LOSSES_DB / 10.0)
         self.noise_figure_l = 10 ** (self.NOISE_FIGURE_DB / 10.0)
-        self.noise_power_w = (
-            BOLTZMANN_K * 290.0 * self.BANDWIDTH_HZ * self.noise_figure_l
-        )
+        self.noise_power_w = BOLTZMANN_K * 290.0 * self.bandwidth_hz * self.noise_figure_l
         self.active = False
         self.snr_db = -99.0
+        self.look_angle_deg = 0.0
 
     def compute_snr(
         self, range_m: float, target_rcs_m2: float, extra_noise_w: float = 0.0
@@ -49,7 +155,7 @@ class ARHSeeker:
         if range_m < 1.0:
             range_m = 1.0
         num = (
-            self.PEAK_POWER_W
+            self.peak_power_w
             * self.gain_linear**2
             * self.wavelength_m**2
             * target_rcs_m2
@@ -64,7 +170,13 @@ class ARHSeeker:
         return self.snr_db
 
     def has_lock(self) -> bool:
-        return self.active and self.snr_db >= self.LOCK_THRESHOLD_DB
+        return self.active and self.snr_db >= self.lock_threshold_db
+
+    def target_in_fov(self, boresight: Vector3, los: Vector3) -> bool:
+        dot = boresight[0] * los[0] + boresight[1] * los[1] + boresight[2] * los[2]
+        dot = max(-1.0, min(1.0, dot))
+        self.look_angle_deg = math.degrees(math.acos(dot))
+        return self.look_angle_deg <= self.fov_deg / 2.0
 
 
 # ──────────────────────────────────────────────────────────────
@@ -90,13 +202,15 @@ class Missile:
     NAV_RATIO = 4.0
     FUZE_RANGE_M = 35.0
     PK_RADIUS_M = 100.0
-    SEEKER_BLIND_GRACE = 20
-
+    MIN_LAUNCH_RANGE_M = 1_000.0
+    MAX_LAUNCH_RANGE_M = 85_000.0
+    MAX_LAUNCH_ALTITUDE_M = 20_000.0
     # How many consecutive update frames the seeker must fail before going BLIND.
     # At ~50ms/frame this is ~1 second of continuous SNR loss (not a single glitch).
     SEEKER_BLIND_GRACE = 20
 
-    def __init__(self, mid: int, launcher_pos: Tuple[float, float, float]):
+    def __init__(self, mid: int, launcher_pos: Position3, variant: MissileVariant):
+        self.variant = variant
         self.id = mid
         self.x_m, self.y_m, self.z_m = launcher_pos
         self.vx_ms = 0.0
@@ -105,20 +219,31 @@ class Missile:
         self.flight_time_s = 0.0
         self.state = "SARH"
         self.target_id: Optional[int] = None
-        self.seeker = ARHSeeker()
+        self.seeker = ARHSeeker(variant)
         self.dist_to_tgt_m = 999_999.0
         self.closing_vel_ms = 0.0
         self.seeker_snr_db = -99.0
+        self.weather_att_db = 0.0
+        self.chaff_rcs_m2 = 0.0
+        self.guidance_quality = 1.0
+        self.seeker_look_angle_deg = 0.0
+        self._last_los: Optional[Vector3] = None
         self._seeker_fail_frames: int = 0
         # Unit vector from launcher to target at launch — used during boost phase
         # so the high-thrust motor accelerates the missile in the right direction
         # before PN guidance takes over.  Set on first update() call.
-        self._boost_dir: Optional[Tuple[float, float, float]] = None
+        self._boost_dir: Optional[Vector3] = None
 
     def speed(self) -> float:
         return math.sqrt(self.vx_ms**2 + self.vy_ms**2 + self.vz_ms**2)
 
-    def get_position(self) -> Tuple[float, float, float]:
+    def velocity_unit_vector(self) -> Vector3:
+        spd = self.speed()
+        if spd < 1.0:
+            return self._boost_dir if self._boost_dir is not None else (1.0, 0.0, 0.0)
+        return (self.vx_ms / spd, self.vy_ms / spd, self.vz_ms / spd)
+
+    def get_position(self) -> Position3:
         return (self.x_m, self.y_m, self.z_m)
 
     def range_from_origin(self) -> float:
@@ -130,8 +255,8 @@ class Missile:
     def update(
         self,
         dt: float,
-        target_pos: Tuple[float, float, float],
-        target_vel: Tuple[float, float, float],
+        target_pos: Position3,
+        target_vel: Vector3,
         target_rcs_m2: float,
         fcr_lock_active: bool,
         weather_att_db: float = 0.0,
@@ -164,7 +289,7 @@ class Missile:
 
         # ── State machine ─────────────────────────────────────
         if self.state == "SARH":
-            if dist <= ARHSeeker.PITBULL_RANGE_M:
+            if dist <= self.variant.pitbull_range_m:
                 self.state = "PITBULL"
                 self.seeker.active = True
                 self._seeker_fail_frames = 0
@@ -182,13 +307,29 @@ class Missile:
 
         if self.state == "PITBULL":
             eff_rcs = target_rcs_m2
+            los = (dx / dist, dy / dist, dz / dist)
+            self._last_los = los
+            if not self.seeker.target_in_fov(self.velocity_unit_vector(), los):
+                self._seeker_fail_frames += 1
+                if self._seeker_fail_frames > self.SEEKER_BLIND_GRACE:
+                    self.state = "BLIND"
+                    return
+            else:
+                self._seeker_fail_frames = 0
+            self.seeker_look_angle_deg = self.seeker.look_angle_deg
             # Chaff confusion: if chaff RCS >> target, seeker may track chaff
             if chaff_rcs_m2 > eff_rcs * 5 and chaff_rcs_m2 > 0:
                 eff_rcs = chaff_rcs_m2
+                self.guidance_quality = 0.35
+            else:
+                self.guidance_quality = 1.0
             att_f = 10 ** (-weather_att_db / 10.0)
             snr = self.seeker.compute_snr(dist, eff_rcs * att_f, extra_jammer_noise_w)
             self.seeker_snr_db = snr
+            self.weather_att_db = weather_att_db
+            self.chaff_rcs_m2 = chaff_rcs_m2
             if not self.seeker.has_lock():
+                self.guidance_quality *= 0.45
                 # Seeker SNR below threshold — allow SEEKER_BLIND_GRACE frames
                 # of coasting (last known heading) before going BLIND.
                 self._seeker_fail_frames += 1
@@ -209,7 +350,7 @@ class Missile:
         if (
             self.flight_time_s > 3.0
             and closing_vel < -50.0  # clearly diverging (not marginal)
-            and dist > self.PK_RADIUS_M * 3  # well outside 300 m kill zone
+            and dist > self.variant.pk_radius_m * 3  # well outside kill zone
         ):
             self.state = "MISSED"
             return
@@ -233,7 +374,7 @@ class Missile:
 
             # Proximity fuze check inside sub-step
             sv = -(dx * dvx + dy * dvy + dz * dvz) / sd
-            if sd < self.FUZE_RANGE_M and self.flight_time_s > 1.0:
+            if sd < self.variant.fuze_range_m and self.flight_time_s > 1.0:
                 self.state = "DETONATED"
                 self.dist_to_tgt_m = sd
                 return
@@ -252,9 +393,9 @@ class Missile:
                 # Steer lateral acceleration directly toward target.
                 # PN requires non-zero omega; at low speed omega ≈ 0 so PN
                 # commands are negligible — pure pursuit bridges that gap.
-                pursuit_ax = lx * self.MAX_G * 9.81
-                pursuit_ay = ly * self.MAX_G * 9.81
-                pursuit_az = lz * self.MAX_G * 9.81
+                pursuit_ax = lx * self.variant.max_g * 9.81
+                pursuit_ay = ly * self.variant.max_g * 9.81
+                pursuit_az = lz * self.variant.max_g * 9.81
                 # Project out the component along velocity (no reverse thrust)
                 vhat_x = self.vx_ms / spd
                 vhat_y = self.vy_ms / spd
@@ -274,30 +415,32 @@ class Missile:
                 #          = (r × v_rel) / |r|²  (cross-product form)
                 # The command direction is perpendicular to LOS in the ω plane.
                 closing_speed = max(abs(sv), 100.0)
-                ax = self.NAV_RATIO * closing_speed * (wy * lz - wz * ly)
-                ay = self.NAV_RATIO * closing_speed * (wz * lx - wx * lz)
-                az_cmd = self.NAV_RATIO * closing_speed * (wx * ly - wy * lx)
+                effective_nav = self.variant.nav_ratio * self.guidance_quality
+                ax = effective_nav * closing_speed * (wy * lz - wz * ly)
+                ay = effective_nav * closing_speed * (wz * lx - wx * lz)
+                az_cmd = effective_nav * closing_speed * (wx * ly - wy * lx)
 
             cmd = math.sqrt(ax**2 + ay**2 + az_cmd**2)
-            if cmd > self.MAX_G * 9.81 and cmd > 0:
-                s = self.MAX_G * 9.81 / cmd
+            max_accel = self.variant.max_g * 9.81 * self.guidance_quality
+            if cmd > max_accel and cmd > 0:
+                s = max_accel / cmd
                 ax *= s
                 ay *= s
                 az_cmd *= s
 
             # Thrust: high-thrust boost toward LOS for first 3s, then sustain
-            if self.flight_time_s < self.BURN_TIME_S:
+            if self.flight_time_s < self.variant.burn_time_s:
                 if (
-                    self.flight_time_s < self.BOOST_TIME_S
+                    self.flight_time_s < self.variant.boost_time_s
                     and self._boost_dir is not None
                 ):
-                    ta = self.BOOST_THRUST_N / self.MASS_KG
+                    ta = self.variant.boost_thrust_n / self.variant.mass_kg
                     bx, by, bz = self._boost_dir
                     ax += ta * bx
                     ay += ta * by
                     az_cmd += ta * bz
                 else:
-                    ta = self.THRUST_N / self.MASS_KG
+                    ta = self.variant.sustain_thrust_n / self.variant.mass_kg
                     ax += ta * (self.vx_ms / spd)
                     ay += ta * (self.vy_ms / spd)
                     az_cmd += ta * (self.vz_ms / spd)
@@ -305,7 +448,7 @@ class Missile:
             # Aerodynamic drag
             rho = 1.225 * math.exp(-self.z_m / 8500.0)
             drag = (
-                0.5 * rho * spd**2 * self.DRAG_COEFF * self.BODY_AREA_M2 / self.MASS_KG
+                0.5 * rho * spd**2 * self.DRAG_COEFF * self.BODY_AREA_M2 / self.variant.mass_kg
             )
             ax -= drag * (self.vx_ms / spd)
             ay -= drag * (self.vy_ms / spd)
@@ -336,7 +479,7 @@ class AntiRadiationMissile:
     LETHAL_RAD_M = 50.0
 
     def __init__(
-        self, arm_id: int, pos: Tuple[float, float, float], heading_deg: float
+        self, arm_id: int, pos: Position3, heading_deg: float
     ):
         self.id = arm_id
         self.x_m, self.y_m, self.z_m = pos
@@ -348,7 +491,7 @@ class AntiRadiationMissile:
         self.state = "HOMING"
 
     def update(
-        self, dt: float, radar_emitting: bool, radar_pos: Tuple[float, float, float]
+        self, dt: float, radar_emitting: bool, radar_pos: Position3
     ):
         if self.state in ("DETONATED", "MISSED", "BLIND"):
             return
@@ -382,18 +525,54 @@ class WeaponsManager:
     def __init__(self):
         self.missiles: Dict[int, Missile] = {}
         self.arms: Dict[int, AntiRadiationMissile] = {}
+        self.selected_variant_name = "hawk"
         self._next_mid = 1
         self._next_arm_id = 1
 
-    def launch(self, target_id: int, launcher_pos: Tuple[float, float, float]) -> int:
+    @property
+    def selected_variant(self) -> MissileVariant:
+        return MISSILE_VARIANTS[self.selected_variant_name]
+
+    def select_variant(self, name: str) -> bool:
+        key = name.lower()
+        if key not in MISSILE_VARIANTS:
+            return False
+        self.selected_variant_name = key
+        return True
+
+    def launch(
+        self, target_id: int, launcher_pos: Position3, variant_name: Optional[str] = None
+    ) -> int:
         mid = self._next_mid
-        m = Missile(mid, launcher_pos)
+        variant = MISSILE_VARIANTS[variant_name or self.selected_variant_name]
+        m = Missile(mid, launcher_pos, variant)
         m.target_id = target_id
         self.missiles[mid] = m
         self._next_mid += 1
         return mid
 
-    def spawn_arm(self, pos: Tuple[float, float, float], heading_deg: float) -> int:
+    def launch_envelope_status(
+        self, target_pos: Position3, launcher_pos: Position3, variant_name: Optional[str] = None
+    ) -> tuple[bool, str]:
+        variant = MISSILE_VARIANTS[variant_name or self.selected_variant_name]
+        dx = target_pos[0] - launcher_pos[0]
+        dy = target_pos[1] - launcher_pos[1]
+        dz = target_pos[2] - launcher_pos[2]
+        slant_range_m = math.sqrt(dx**2 + dy**2 + dz**2)
+
+        if slant_range_m < variant.min_launch_range_m:
+            return False, "target inside minimum missile range"
+        if slant_range_m > variant.max_launch_range_m:
+            range_nm = slant_range_m / 1852.0
+            max_nm = variant.max_launch_range_m / 1852.0
+            return False, f"target out of range ({range_nm:.0f} NM > {max_nm:.0f} NM)"
+        if target_pos[2] > variant.max_launch_altitude_m:
+            altitude_ft = target_pos[2] * 3.28084
+            max_ft = variant.max_launch_altitude_m * 3.28084
+            return False, f"target above missile ceiling ({altitude_ft:.0f} ft > {max_ft:.0f} ft)"
+        return True, "inside launch envelope"
+
+    def spawn_arm(self, pos: Position3, heading_deg: float) -> int:
         aid = self._next_arm_id
         self.arms[aid] = AntiRadiationMissile(aid, pos, heading_deg)
         self._next_arm_id += 1
@@ -419,16 +598,12 @@ class WeaponsManager:
                 done.append(mid)
                 continue
 
-            att_db = weather_fn(
-                m.x_m, m.y_m, m.z_m, t.x_m, t.y_m, t.z_m, ARHSeeker.FREQ_HZ
-            )
+            att_db = weather_fn(m.x_m, m.y_m, m.z_m, t.x_m, t.y_m, t.z_m, m.seeker.freq_hz)
 
             total_jnoise_w = 0.0
             for jammer, jpos in active_jammers:
                 rng = math.sqrt((jpos[0] - m.x_m) ** 2 + (jpos[1] - m.y_m) ** 2)
-                total_jnoise_w += jammer.jamming_noise_watts(
-                    rng, ARHSeeker.BANDWIDTH_HZ, ARHSeeker.FREQ_HZ
-                )
+                total_jnoise_w += jammer.jamming_noise_watts(rng, m.seeker.bandwidth_hz, m.seeker.freq_hz)
 
             chaff_rcs = 0.0
             for cb in ew_manager.chaff_bundles.values():
@@ -455,7 +630,7 @@ class WeaponsManager:
         return done
 
     def update_arms(
-        self, dt: float, radar_emitting: bool, radar_pos: Tuple[float, float, float]
+        self, dt: float, radar_emitting: bool, radar_pos: Position3
     ) -> List[int]:
         done = []
         for aid, arm in list(self.arms.items()):
