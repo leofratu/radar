@@ -4,13 +4,11 @@ Includes SEAD, stealth-raid, package, wild-weasel scenarios.
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 import math
 import random
-import numpy as np
-
 from targets.aircraft import Target
-from physics.rcs import ALL_AIRCRAFT, STEALTH_AIRCRAFT
+from physics.rcs import ALL_AIRCRAFT
 
 
 @dataclass
@@ -233,7 +231,7 @@ class ScenarioGenerator:
             offset = random.uniform(-15, 15)
             t = self.tm.spawn_at_position(
                 "f4",
-                rng_nm := random.uniform(140, 200),
+                random.uniform(140, 200),
                 (entry_brg + offset) % 360,
                 random.uniform(5000, 15000),  # low altitude
                 hdg,
