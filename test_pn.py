@@ -1,25 +1,74 @@
-from typing import Tuple, Dict, List
-import math
 from targets.aircraft import Target
 from weapons.missile import WeaponsManager
 
 
-def test_pn_loop():
+def zero_weather_attenuation(*args: float) -> float:
+    return 0.0
+
+
+class EmptyEWManager:
+    def __init__(self) -> None:
+        self.chaff_bundles = {}
+
+
+def test_pn_loop() -> None:
     wm = WeaponsManager()
-    t = Target(1, "mig21", (15000, 15000, 5000), (-300, -300, 0), 225)
-    targets = {1: t}
+    target = Target(1, "mig21", (15000, 15000, 5000), (-300, -300, 0), 225)
+    targets = {1: target}
     mid = wm.launch(1, (0, 0, 0))
 
-    print(f"Time 0s: Target at {t.x_m:.0f}, {t.y_m:.0f}, {t.z_m:.0f}")
-    for i in range(40):
-        t.update(1.0)
-        wm.update(1.0, targets)
-        m = wm.missiles[mid]
-        print(
-            f"Time {i + 1}s: Msl Pos: ({m.x_m:.0f}, {m.y_m:.0f}, {m.z_m:.0f}) Vel: {m.get_velocity():.0f}m/s Dist: {m.distance_to_target_m:.0f}m State: {m.state}"
+    initial_distance = wm.missiles[mid].dist_to_tgt_m
+
+    for _ in range(30):
+        target.update(0.5)
+        wm.update_missiles(
+            0.5,
+            targets,
+            fcr_locked_id=1,
+            weather_fn=zero_weather_attenuation,
+            ew_manager=EmptyEWManager(),
+            active_jammers=[],
         )
-        if m.state in ["DETONATED", "MISSED"]:
+        missile = wm.missiles.get(mid)
+        if missile is None or missile.state in ("DETONATED", "MISSED", "BLIND"):
             break
+
+    missile = wm.missiles[mid]
+    assert missile.flight_time_s > 0.0
+    assert missile.speed() > 0.0
+    assert missile.dist_to_tgt_m < initial_distance
+    assert missile.state in ("SARH", "PITBULL", "DETONATED")
+
+
+def test_launch_envelope_rejects_out_of_range_target() -> None:
+    wm = WeaponsManager()
+    target_pos = (120_000.0, 0.0, 5_000.0)
+
+    can_launch, reason = wm.launch_envelope_status(target_pos, (0.0, 0.0, 0.0))
+
+    assert not can_launch
+    assert "out of range" in reason
+
+
+def test_missile_variant_changes_envelope() -> None:
+    wm = WeaponsManager()
+    target_pos = (60_000.0, 0.0, 5_000.0)
+
+    can_hawk, _ = wm.launch_envelope_status(target_pos, (0.0, 0.0, 0.0), "hawk")
+    can_erint, reason = wm.launch_envelope_status(target_pos, (0.0, 0.0, 0.0), "erint")
+
+    assert can_hawk
+    assert not can_erint
+    assert "out of range" in reason
+
+
+def test_select_variant_applies_to_new_launches() -> None:
+    wm = WeaponsManager()
+
+    assert wm.select_variant("hawk-pip3")
+    mid = wm.launch(1, (0.0, 0.0, 0.0))
+
+    assert wm.missiles[mid].variant.name == "hawk-pip3"
 
 
 if __name__ == "__main__":
