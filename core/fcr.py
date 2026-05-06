@@ -1,7 +1,4 @@
-from dataclasses import dataclass
-from typing import Optional, Tuple
-import numpy as np
-import time
+from typing import Optional
 import math
 
 from .transmitter import Transmitter
@@ -14,6 +11,9 @@ FCR_SLEW_RATE_DEG_S = 120.0
 
 # How many consecutive frames below threshold before quality starts dropping
 GRACE_FRAMES = 5
+FCR_MIN_ELEVATION_DEG = -2.0
+FCR_MAX_ELEVATION_DEG = 65.0
+FCR_ACQUISITION_THRESHOLD_DB = 8.0
 
 
 class TrackingRadar:
@@ -85,11 +85,52 @@ class TrackingRadar:
             "poor_snr_frames": self._poor_snr_frames,
         }
 
-    def break_lock(self):
-        self.tracking_target_id = None
-        self.lock_quality = 0.0
-        self.lock_snr_db = 0.0
-        self._poor_snr_frames = 0
+    def acquisition_status(
+        self,
+        target_pos: dict,
+        target_rcs_m2: float,
+        weather: WeatherManager,
+    ) -> tuple[bool, str, float]:
+        rng_m = target_pos["range_m"]
+        az_deg = target_pos["bearing_deg"]
+        el_deg = target_pos["elevation_deg"]
+
+        if not FCR_MIN_ELEVATION_DEG <= el_deg <= FCR_MAX_ELEVATION_DEG:
+            return False, f"outside elevation limits ({el_deg:.1f} deg)", -99.0
+
+        max_range_m = self.max_track_range_m(target_rcs_m2, FCR_ACQUISITION_THRESHOLD_DB)
+        if rng_m > max_range_m:
+            return False, f"outside FCR range ({rng_m / 1852.0:.0f} NM)", -99.0
+
+        snr_db = self.estimate_snr_db(target_pos, target_rcs_m2)
+        target_x = rng_m * math.sin(math.radians(az_deg))
+        target_y = rng_m * math.cos(math.radians(az_deg))
+        att_db = weather.calculate_attenuation_db(
+            0, 0, 0, target_x, target_y, target_pos["altitude_m"], self.transmitter.frequency_hz
+        )
+        snr_db -= att_db
+
+        if snr_db < FCR_ACQUISITION_THRESHOLD_DB:
+            return False, f"insufficient FCR SNR ({snr_db:.1f} dB)", snr_db
+
+        return True, "FCR acquisition gate clear", snr_db
+
+    def estimate_snr_db(self, target_pos: dict, target_rcs_m2: float) -> float:
+        rng_m = max(target_pos["range_m"], 1.0)
+        gain_linear = self.antenna.gain_linear
+        losses_linear = 10 ** (self.losses_db / 10.0)
+        numerator = (
+            self.transmitter.peak_power_w
+            * (gain_linear**2)
+            * (self.wavelength_m**2)
+            * target_rcs_m2
+        )
+        denominator = ((4 * math.pi) ** 3) * (rng_m**4) * losses_linear
+        received_power_w = numerator / denominator
+        noise_power_w = self.receiver.noise_power_w
+        if received_power_w <= 0 or noise_power_w <= 0:
+            return -99.0
+        return 10 * math.log10(received_power_w / noise_power_w)
 
     # ── Main tracking update ──────────────────────────────────
     def update_track(
@@ -130,35 +171,14 @@ class TrackingRadar:
         az_err = abs(((az_true - self.current_azimuth_deg + 180) % 360) - 180)
         el_err = abs(el_true - self.current_elevation_deg)
 
-        # ── SNR calculation ────────────────────────────────────
-        gain_linear = self.antenna.gain_linear
-        losses_linear = 10 ** (self.losses_db / 10.0)
-
-        numerator = (
-            self.transmitter.peak_power_w
-            * (gain_linear**2)
-            * (self.wavelength_m**2)
-            * target_rcs_m2
-        )
-        denominator = ((4 * math.pi) ** 3) * (max(rng_m, 1.0) ** 4) * losses_linear
-        received_power_w = numerator / denominator
-
-        # Weather attenuation
+        snr_db = self.estimate_snr_db(target_pos, target_rcs_m2)
         target_x = rng_m * math.sin(math.radians(az_true))
         target_y = rng_m * math.cos(math.radians(az_true))
         target_z = target_pos["altitude_m"]
         att_db = weather.calculate_attenuation_db(
             0, 0, 0, target_x, target_y, target_z, self.transmitter.frequency_hz
         )
-        received_power_w *= 10 ** (-att_db / 10.0)
-
-        noise_power_w = self.receiver.noise_power_w
-        snr_linear = received_power_w / noise_power_w if noise_power_w > 0 else 0.0
-
-        if snr_linear > 0:
-            snr_db = 10 * math.log10(snr_linear)
-        else:
-            snr_db = -99.0
+        snr_db -= att_db
 
         # ── Doppler notch (FCR-specific) ──────────────────────
         # The FCR is a CW illuminator — it does NOT use pulse MTI cancellation.
