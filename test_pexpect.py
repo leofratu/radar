@@ -1,4 +1,6 @@
-import pexpect
+import pytest
+
+pexpect = pytest.importorskip("pexpect")
 import sys
 
 
