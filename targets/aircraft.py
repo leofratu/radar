@@ -6,7 +6,7 @@ Target aircraft with:
   - EW equipment: noise jammer, chaff dispenser
 """
 
-from typing import Tuple, List, Optional
+from typing import Tuple, Optional
 import math
 import random
 
