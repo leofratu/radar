@@ -474,9 +474,10 @@ class CursesTUI:
         self._box(w, oy, ox, h, ww, f"WEAPONS  ({len(missiles)} IN FLIGHT)")
         if not missiles:
             self._put(w, oy + 2, ox + 2, "LAUNCHERS READY", self.c(1))
-            self._put(w, oy + 3, ox + 2, "Use: fire | salvo", self.c(2))
+            self._put(w, oy + 3, ox + 2, "Use: fire [type] | salvo [type]", self.c(2))
+            self._put(w, oy + 4, ox + 2, "Types: hawk hawk-pip3 erint", self.c(2))
         else:
-            hdr = "MSL  STATE    DIST_TGT  MACH  SNR_SEEKER  GUIDE"
+            hdr = "MSL TYPE       STATE    DIST_TGT  MACH  SNR  GUIDE"
             self._put(w, oy + 1, ox + 2, hdr, self.c(3) | curses.A_UNDERLINE)
             for i, m in enumerate(missiles[: h - 3]):
                 mach = m["velocity_ms"] / 343.0
@@ -494,7 +495,7 @@ class CursesTUI:
                     else self.c(1)
                 )
                 row = (
-                    f"M{m['id']:<3} {state:<8} "
+                    f"M{m['id']:<3} {m.get('variant', ''):<10} {state:<8} "
                     f"{m['dist_to_tgt_m'] / 1000:>5.1f}km  "
                     f"M{mach:<4.1f} {snr_s}  {m['guide_mode']}"
                 )
@@ -535,6 +536,9 @@ class CursesTUI:
         self._put(
             w, max_y - 1, 0, f"CMD > {self.command_buffer}_", self.c(3) | curses.A_BOLD
         )
+        if self.command_buffer.startswith("/"):
+            hint = "/ help | / fire [missile] | / missile list | / missile select <type>"
+            self._put(w, max_y - 2, 2, hint[: max_x - 4], self.c(2))
 
     # ──────────────────────────────────────────────────────────
     def add_message(self, msg: str):
