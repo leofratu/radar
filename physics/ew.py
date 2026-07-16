@@ -20,9 +20,10 @@ class ChaffBundle:
     x_m: float
     y_m: float
     z_m: float
-    rcs_m2: float = 800.0  # peak RCS immediately after deployment
+    rcs_m2: float = 800.0  # peak RCS after bloom
     age_sec: float = 0.0
-    lifetime_sec: float = 45.0  # fades to 0 over this period
+    lifetime_sec: float = 45.0  # total life; bloom then decay to 0
+    bloom_sec: float = 2.5  # time to reach peak RCS after deployment
     # chaff drifts with wind (slow)
     vx_ms: float = field(default_factory=lambda: random.uniform(-5, 5))
     vy_ms: float = field(default_factory=lambda: random.uniform(-5, 5))
@@ -36,8 +37,25 @@ class ChaffBundle:
 
     @property
     def current_rcs_m2(self) -> float:
-        """RCS decays linearly to zero over its lifetime."""
-        fade = max(0.0, 1.0 - self.age_sec / self.lifetime_sec)
+        """
+        RCS bloom then decay.
+
+        Real chaff clouds expand after burst: RCS rises over ~bloom_sec to peak,
+        then falls roughly linearly as dipoles disperse and fall out of band.
+        """
+        if self.age_sec >= self.lifetime_sec or self.lifetime_sec <= 0:
+            return 0.0
+        bloom = max(0.05, min(self.bloom_sec, self.lifetime_sec * 0.4))
+        if self.age_sec < bloom:
+            # Smooth rise (ease-out): starts low, reaches peak at bloom
+            t = self.age_sec / bloom
+            scale = t * t * (3.0 - 2.0 * t)  # smoothstep 0→1
+            return self.rcs_m2 * scale
+        # Linear decay from peak to zero over remaining life
+        remain = self.lifetime_sec - bloom
+        if remain <= 0:
+            return 0.0
+        fade = max(0.0, 1.0 - (self.age_sec - bloom) / remain)
         return self.rcs_m2 * fade
 
     @property
@@ -48,12 +66,15 @@ class ChaffBundle:
 @dataclass
 class NoiseJammer:
     """
-    A noise jammer carried by a target aircraft.
-    Raises the effective noise floor seen at any radar within its beam.
+    Airborne noise jammer (self-protect / escort).
+
+    power_w is treated as *transmitter* power; gain_db is the jammer antenna.
+    Defaults are self-protect class (~kW ERP), not multi-MW stand-off pods —
+    the old 30 dB gain on 5 kW made ~5 MW ERP and blanked the whole PPI.
     """
 
-    power_w: float = 5000.0  # Effective Radiated Power (ERP)
-    gain_db: float = 30.0  # Jammer antenna gain
+    power_w: float = 5000.0  # Transmitter power (W)
+    gain_db: float = 10.0  # Jammer antenna gain (self-protect / escort)
     bandwidth_hz: float = 500e6  # Jamming bandwidth (covers whole band)
     active: bool = False
 
@@ -65,17 +86,22 @@ class NoiseJammer:
         self, range_m: float, radar_bandwidth_hz: float, freq_hz: float
     ) -> float:
         """
-        Compute the jamming power delivered to a victim radar receiver.
-        Uses one-way path loss (jammer → radar).
+        Jamming power into a victim radar receiver (one-way R⁻² Friis).
+
+        Victim receive aperture is modest (not full search-radar mainlobe gain)
+        so a single aircraft cannot raise the global noise floor by 40+ dB.
         """
         if not self.active or range_m < 1.0:
             return 0.0
-        wavelength_m = SPEED_OF_LIGHT / freq_hz
+        wavelength_m = SPEED_OF_LIGHT / max(freq_hz, 1.0)
+        # One-way free-space path loss ∝ R² (Friis)
         path_loss = (4 * math.pi * range_m / wavelength_m) ** 2
-        # Receive antenna gain assumed isotropic (~0 dBi) for simplicity
-        received_j_w = self.erp_w / path_loss
+        # Victim antenna: ~0 dBi effective for noise-floor estimate (sidelobe /
+        # omni assumption). Mainlobe coupling is applied by the caller via
+        # sector weighting.
+        received_j_w = self.erp_w / max(path_loss, 1.0)
         # Scale by bandwidth overlap ratio
-        bw_ratio = min(1.0, radar_bandwidth_hz / self.bandwidth_hz)
+        bw_ratio = min(1.0, radar_bandwidth_hz / max(self.bandwidth_hz, 1.0))
         return received_j_w * bw_ratio
 
     def jsn_ratio_db(
@@ -90,6 +116,40 @@ class NoiseJammer:
         if j_w <= 0 or radar_noise_w <= 0:
             return -99.0
         return 10 * math.log10(j_w / radar_noise_w)
+
+    def burn_through_range(
+        self,
+        target_rcs_m2: float,
+        radar_power_w: float,
+        radar_gain_db: float,
+        freq_hz: float,
+        radar_bandwidth_hz: float,
+        required_sj_db: float = 0.0,
+    ) -> float:
+        """
+        Self-screening noise jammer burn-through range.
+
+        Echo ∝ R⁻⁴ (two-way); jamming ∝ R⁻² (one-way) → S/J ∝ R².
+        With monostatic Gr cancelling and λ cancelling:
+
+          R_bt = sqrt( (P_t G σ B_j) / (4π (S/J)_req P_j G_j B_r) )
+
+        Returns range in metres (0 if inactive / invalid).
+        freq_hz is accepted for API symmetry with jamming_noise_watts.
+        """
+        if not self.active or target_rcs_m2 <= 0 or radar_power_w <= 0:
+            return 0.0
+        _ = freq_hz  # λ cancels in the monostatic self-protect derivation
+        g_r = 10 ** (radar_gain_db / 10.0)
+        sj_req = 10 ** (required_sj_db / 10.0)
+        b_r = max(radar_bandwidth_hz, 1.0)
+        b_j = max(self.bandwidth_hz, 1.0)
+        # R_bt² = P_t G σ B_j / (4π (S/J) P_j G_j B_r)
+        numerator = radar_power_w * g_r * target_rcs_m2 * b_j
+        denominator = 4.0 * math.pi * sj_req * self.erp_w * b_r
+        if denominator <= 0 or numerator <= 0:
+            return 0.0
+        return math.sqrt(numerator / denominator)
 
 
 class EWManager:

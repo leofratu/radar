@@ -56,13 +56,15 @@ class Radar:
         if antenna_gain_linear is None:
             antenna_gain_linear = self.antenna.gain_linear
 
+        # Guard R→0 so R^4 does not explode; 1 m is far below any instrumented bin
+        range_m = max(float(range_m), 1.0)
         losses_linear = 10 ** (self.losses_db / 10.0)
 
         numerator = (
             self.transmitter.peak_power_w
             * (antenna_gain_linear**2)
             * (self.wavelength_m**2)
-            * target_rcs_m2
+            * max(float(target_rcs_m2), 0.0)
         )
 
         denominator = ((4 * np.pi) ** 3) * (range_m**4) * losses_linear
@@ -71,10 +73,9 @@ class Radar:
 
     def calculate_snr(self, received_power_w: float) -> float:
         noise_power = self.receiver.noise_power_w
-        snr_linear = received_power_w / noise_power
-        if snr_linear <= 0:
+        if noise_power <= 0.0 or received_power_w <= 0.0:
             return -100.0
-        return 10 * np.log10(snr_linear)
+        return 10 * np.log10(received_power_w / noise_power)
 
     def max_detection_range(
         self, target_rcs_m2: float, required_snr_db: float = 13.0
@@ -125,10 +126,10 @@ class Radar:
         return detected, snr_db, received_power, gain
 
     def horizon_range_m(self, target_alt_m: float) -> float:
-        range_m = 4.12 * (
-            1000 * np.sqrt(self.location_alt_m) + 1000 * np.sqrt(target_alt_m)
-        )
-        return range_m * 1852.0
+        """4/3-Earth geometric radio horizon (meters); delegates to physics."""
+        from physics.propagation import horizon_range_m as _horizon_range_m
+
+        return _horizon_range_m(self.location_alt_m, target_alt_m)
 
     @classmethod
     def fps20_gci(cls) -> "Radar":

@@ -73,3 +73,7 @@ def test_select_variant_applies_to_new_launches() -> None:
 
 if __name__ == "__main__":
     test_pn_loop()
+    test_launch_envelope_rejects_out_of_range_target()
+    test_missile_variant_changes_envelope()
+    test_select_variant_applies_to_new_launches()
+    print("test_pn: all passed")

@@ -4,6 +4,41 @@ from typing import List
 from dataclasses import dataclass
 
 
+# ITU-R P.838-3 style k, α for specific rain attenuation γ = k R^α (dB/km),
+# horizontal polarization, one-way. Band midpoints used for lookup.
+# Values approximate Table 1 (k_H, α_H) at representative band centres.
+_RAIN_KA_BY_BAND = (
+    # (freq_ghz_max, k, alpha)
+    (1.5, 0.0000387, 0.912),   # L
+    (3.0, 0.000138, 0.963),    # S low
+    (4.0, 0.000650, 1.121),    # S / C low
+    (6.0, 0.00175, 1.308),     # C
+    (10.0, 0.0101, 1.276),     # X
+    (15.0, 0.0367, 1.154),     # Ku
+    (20.0, 0.0751, 1.099),     # K low
+    (30.0, 0.187, 1.021),      # Ka
+    (40.0, 0.350, 0.939),      # Q/V edge
+)
+
+
+def _rain_k_alpha(freq_ghz: float):
+    """Return (k, alpha) for γ = k R^α [dB/km] at the given frequency."""
+    f = max(0.5, freq_ghz)
+    prev_f, prev_k, prev_a = 0.5, 0.00001, 0.9
+    for f_hi, k, alpha in _RAIN_KA_BY_BAND:
+        if f <= f_hi:
+            if f_hi <= prev_f:
+                return k, alpha
+            # Log-frequency lerp between table points for smoother bands
+            t = (math.log(f) - math.log(prev_f)) / (math.log(f_hi) - math.log(prev_f))
+            t = max(0.0, min(1.0, t))
+            k_i = prev_k * (k / prev_k) ** t if prev_k > 0 and k > 0 else k
+            a_i = prev_a + t * (alpha - prev_a)
+            return k_i, a_i
+        prev_f, prev_k, prev_a = f_hi, k, alpha
+    return prev_k, prev_a
+
+
 @dataclass
 class StormCell:
     id: int
@@ -20,7 +55,7 @@ class StormCell:
         self.y_m += self.vy_ms * dt_sec
 
     def is_point_inside(self, x: float, y: float, z: float) -> bool:
-        if z > self.top_alt_m:
+        if z < 0.0 or z > self.top_alt_m:
             return False
         dist_sq = (x - self.x_m) ** 2 + (y - self.y_m) ** 2
         return dist_sq <= self.radius_m**2
@@ -28,59 +63,75 @@ class StormCell:
     def get_intersection_length(
         self, x1: float, y1: float, z1: float, x2: float, y2: float, z2: float
     ) -> float:
-        """Calculate how much of a 3D line segment passes through this storm cylinder."""
-        # Check altitude first (simplified: if both points above storm, no intersection)
-        if z1 > self.top_alt_m and z2 > self.top_alt_m:
-            return 0.0
-
+        """
+        Length (m) of the 3D line segment inside this storm cylinder
+        (circular footprint, flat top at top_alt_m, floor at z=0).
+        Clips the path against the altitude slab, then against the circle.
+        """
         dx = x2 - x1
         dy = y2 - y1
+        dz = z2 - z1
 
-        # 2D line segment intersection with circle
-        # Line: P(t) = P1 + t * D, where 0 <= t <= 1
-        # Circle: (x - cx)^2 + (y - cy)^2 = r^2
+        # Clip parametric t∈[0,1] to altitude slab 0 ≤ z ≤ top_alt_m
+        t_lo, t_hi = 0.0, 1.0
+        for z_plane, keep_below in ((self.top_alt_m, True), (0.0, False)):
+            if abs(dz) < 1e-9:
+                z_here = z1
+                if keep_below and z_here > z_plane + 1e-9:
+                    return 0.0
+                if not keep_below and z_here < z_plane - 1e-9:
+                    return 0.0
+                continue
+            t_hit = (z_plane - z1) / dz
+            if keep_below:
+                # need z(t) ≤ plane
+                if dz > 0:
+                    t_hi = min(t_hi, t_hit)
+                else:
+                    t_lo = max(t_lo, t_hit)
+            else:
+                # need z(t) ≥ plane
+                if dz > 0:
+                    t_lo = max(t_lo, t_hit)
+                else:
+                    t_hi = min(t_hi, t_hit)
+            if t_lo >= t_hi:
+                return 0.0
 
-        a = dx**2 + dy**2
-        if a < 1e-6:  # Line is basically a point vertically
-            if self.is_point_inside(x1, y1, min(z1, z2)):
-                # Return vertical distance through storm
-                min_z = min(z1, z2)
-                max_z = min(max(z1, z2), self.top_alt_m)
-                return max(0.0, max_z - min_z)
+        # Sub-segment inside altitude slab, now intersect with cylinder in XY
+        px1 = x1 + t_lo * dx
+        py1 = y1 + t_lo * dy
+        sdx = (t_hi - t_lo) * dx
+        sdy = (t_hi - t_lo) * dy
+        a = sdx * sdx + sdy * sdy
+        seg_3d = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+        if a < 1e-6:
+            # Near-vertical path: whole altitude-clipped segment is either in or out
+            z_mid = z1 + 0.5 * (t_lo + t_hi) * dz
+            if self.is_point_inside(px1, py1, z_mid):
+                return abs(t_hi - t_lo) * seg_3d
             return 0.0
 
-        b = 2 * (dx * (x1 - self.x_m) + dy * (y1 - self.y_m))
-        c = (x1 - self.x_m) ** 2 + (y1 - self.y_m) ** 2 - self.radius_m**2
-
-        discriminant = b**2 - 4 * a * c
-
-        if discriminant < 0:
-            return 0.0  # No intersection
-
-        t1 = (-b - math.sqrt(discriminant)) / (2 * a)
-        t2 = (-b + math.sqrt(discriminant)) / (2 * a)
-
-        # Clamp t to segment [0, 1]
-        t_enter = max(0.0, min(1.0, t1))
-        t_exit = max(0.0, min(1.0, t2))
-
-        if t_enter >= t_exit:
+        b = 2.0 * (sdx * (px1 - self.x_m) + sdy * (py1 - self.y_m))
+        c = (px1 - self.x_m) ** 2 + (py1 - self.y_m) ** 2 - self.radius_m**2
+        disc = b * b - 4.0 * a * c
+        if disc < 0.0:
             return 0.0
 
-        # Altitude check along the segment
-        z_enter = z1 + t_enter * (z2 - z1)
-        z_exit = z1 + t_exit * (z2 - z1)
-
-        # If the entire intersecting segment is above the storm
-        if min(z_enter, z_exit) > self.top_alt_m:
+        sqrt_d = math.sqrt(disc)
+        u1 = (-b - sqrt_d) / (2.0 * a)
+        u2 = (-b + sqrt_d) / (2.0 * a)
+        u_enter = max(0.0, min(1.0, u1))
+        u_exit = max(0.0, min(1.0, u2))
+        if u_enter >= u_exit:
             return 0.0
 
-        # Simplified: just return the 2D length. For a more accurate 3D length
-        # we'd need to clip the segment against the top plane.
-        segment_length = math.sqrt(
-            (dx * (t_exit - t_enter)) ** 2 + (dy * (t_exit - t_enter)) ** 2
-        )
-        return segment_length
+        # u is param along altitude-clipped sub-segment; map to full-segment Δt
+        dt = (u_exit - u_enter) * (t_hi - t_lo)
+        if dt <= 0.0:
+            return 0.0
+        return dt * seg_3d
 
 
 class WeatherManager:
@@ -90,19 +141,20 @@ class WeatherManager:
 
     def spawn_random_storm(self, max_range_m: float = 200 * 1852.0):
         # Spawn outside the immediate center, drifting generally east
-        angle = random.uniform(0, 2 * math.pi)
+        # North-referenced bearing (0=N, 90=E) — matches aircraft/FCR frame
+        bearing_deg = random.uniform(0.0, 360.0)
         dist = random.uniform(50 * 1852.0, max_range_m)
-
-        x = dist * math.cos(angle)
-        y = dist * math.sin(angle)
+        rad = math.radians(bearing_deg)
+        x = dist * math.sin(rad)
+        y = dist * math.cos(rad)
 
         radius = random.uniform(10, 40) * 1852.0
         top_alt = random.uniform(20000, 40000) * 0.3048
         rain_rate = random.uniform(5.0, 50.0)  # mm/hr
 
-        # Drift speed 10-30 kts
+        # Drift speed 10-30 kts, mostly east (+x)
         speed = random.uniform(10, 30) * 0.514444
-        drift_angle = random.uniform(-math.pi / 4, math.pi / 4)  # Mostly east
+        drift_angle = random.uniform(-math.pi / 4, math.pi / 4)
         vx = speed * math.cos(drift_angle)
         vy = speed * math.sin(drift_angle)
 
@@ -136,29 +188,14 @@ class WeatherManager:
         total_attenuation = 0.0
 
         freq_ghz = freq_hz / 1e9
+        k, alpha = _rain_k_alpha(freq_ghz)
 
         for storm in self.storms:
             length_m = storm.get_intersection_length(x1, y1, z1, x2, y2, z2)
             if length_m > 0:
                 length_km = length_m / 1000.0
-
-                # Simplified specific attenuation (dB/km) based on frequency and rain rate
-                # ITU-R P.838 model simplified
-                if freq_ghz < 2:
-                    k = 0.0001
-                    alpha = 1.0
-                elif freq_ghz < 4:  # S-band
-                    k = 0.0005
-                    alpha = 1.1
-                elif freq_ghz < 10:  # X-band
-                    k = 0.012
-                    alpha = 1.18
-                else:  # Ku-band
-                    k = 0.035
-                    alpha = 1.15
-
-                specific_att_db_per_km = k * (storm.rain_rate_mm_hr**alpha)
-
+                # ITU-R P.838: γ_R = k R^α  (dB/km, one-way)
+                specific_att_db_per_km = k * (max(0.0, storm.rain_rate_mm_hr) ** alpha)
                 # Two-way attenuation
                 total_attenuation += specific_att_db_per_km * length_km * 2.0
 

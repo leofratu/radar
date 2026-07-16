@@ -24,9 +24,37 @@ EW_PROFILES = {
     "f4": (False, True, True, 0.0),  # ARM carrier
     "f111": (True, True, False, 3000.0),
     "f117": (False, False, False, 0.0),  # stealth - no EW needed
-    "a6": (False, True, False, 0.0),
+    "a6": (False, True, True, 0.0),  # ARM carrier (Wild Weasel)
     "e3": (True, False, False, 15000.0),
 }
+
+# Max sustained turn rate (deg/s) by airframe class — bank / g limited, not instant.
+# Rough order: fighters ~12–18 °/s, strike ~8–12, bombers/AWACS ~3–6.
+_MAX_TURN_RATE_DEG_S = {
+    "mig21": 16.0,
+    "mig25": 10.0,
+    "su7": 12.0,
+    "su15": 12.0,
+    "f4": 12.0,
+    "f104": 14.0,
+    "f111": 8.0,
+    "a6": 9.0,
+    "f117": 8.0,
+    "haveblue": 8.0,
+    "tu95": 3.5,
+    "tu22": 5.0,
+    "b52": 3.0,
+    "e3": 3.5,
+    "p3": 4.0,
+    "kc135": 3.5,
+    "c130": 5.0,
+    "c141": 4.0,
+    "an12": 5.0,
+    "s3": 7.0,
+    "mi24": 20.0,
+    "uh1": 25.0,
+}
+_DEFAULT_MAX_TURN_RATE_DEG_S = 10.0
 
 
 class Target:
@@ -70,25 +98,44 @@ class Target:
         self.evasion_timer_s: float = 0.0
         self.chaff_deploy_timer_s: float = 0.0
         self.evasion_heading_deg: float = heading_deg
+        self.desired_heading_deg: float = heading_deg
         self.arm_launch_cooldown_s: float = 0.0
+        self.max_turn_rate_deg_s: float = _MAX_TURN_RATE_DEG_S.get(
+            self.aircraft_type, _DEFAULT_MAX_TURN_RATE_DEG_S
+        )
 
     # ─────────────────────────────────────────────────────────
     def update(self, dt: float):
-        # Update evasion maneuver
+        # Update evasion maneuver (heading is rate-limited, not snap-turned)
         if self.evading:
             self.evasion_timer_s -= dt
             if self.evasion_timer_s <= 0:
                 self.evading = False
                 self.missile_warning = False
-                # Resume original heading
-                self.set_velocity_polar(self.speed_ms, self.heading_deg)
+                # Hold current heading after break (no instant snap-back)
+                self.desired_heading_deg = self.heading_deg
             else:
-                # Fly the evasion heading
-                self.set_velocity_polar(self.speed_ms, self.evasion_heading_deg)
+                self.desired_heading_deg = self.evasion_heading_deg
 
-        # Jammer activation logic (auto-activate for capable aircraft)
-        if self.has_jammer and not self.jammer_active and self.missile_warning:
-            self.jammer_active = True
+        # Bank-limited turn toward desired heading (deg/s)
+        if dt > 0.0:
+            err = (self.desired_heading_deg - self.heading_deg + 180.0) % 360.0 - 180.0
+            max_step = self.max_turn_rate_deg_s * dt
+            if abs(err) <= max_step:
+                new_hdg = self.desired_heading_deg
+            else:
+                new_hdg = (self.heading_deg + math.copysign(max_step, err)) % 360.0
+            if abs(err) > 1e-6 or abs(new_hdg - self.heading_deg) > 1e-9:
+                self.set_velocity_polar(self.speed_ms, new_hdg, self.vz_ms)
+
+        # Jammer: auto-activate near radar (60 NM) or under missile warning
+        if self.has_jammer and not self.jammer_active:
+            if self.missile_warning:
+                self.jammer_active = True
+            else:
+                ground_rng_m = math.sqrt(self.x_m**2 + self.y_m**2)
+                if ground_rng_m <= 60.0 * 1852.0:
+                    self.jammer_active = True
 
         # Chaff dispense timer
         if self.chaff_deploy_timer_s > 0:
@@ -151,10 +198,10 @@ class Target:
             return False
         if self.arm_launch_cooldown_s > 0:
             return False
-        # Fire if within ~80 NM of radar and radar is hot
+        # Fire if within ~90 NM of radar and radar is hot
         rng = math.sqrt(self.x_m**2 + self.y_m**2)
-        if rng < 80 * 1852.0:
-            self.arm_launch_cooldown_s = 60.0  # once per minute
+        if rng < 90 * 1852.0:
+            self.arm_launch_cooldown_s = 45.0  # more aggressive SEAD cadence
             return True
         return False
 
@@ -202,6 +249,10 @@ class Target:
         self.vy_ms = speed_ms * math.cos(hr)
         self.vz_ms = climb_rate_ms
         self.speed_ms = math.sqrt(self.vx_ms**2 + self.vy_ms**2 + self.vz_ms**2)
+        self.heading_deg = heading_deg % 360.0
+        # Spawner / external set: adopt heading as desired unless actively turning
+        if not self.evading:
+            self.desired_heading_deg = self.heading_deg
 
     def is_stealth(self) -> bool:
         from physics.rcs import STEALTH_AIRCRAFT
@@ -209,12 +260,19 @@ class Target:
         return self.aircraft_type in STEALTH_AIRCRAFT
 
     def get_rcs_m2(
-        self, rx: float, ry: float, with_scintillation: bool = True
+        self,
+        rx: float,
+        ry: float,
+        with_scintillation: bool = True,
+        freq_hz: Optional[float] = None,
     ) -> float:
         from physics.rcs import get_rcs
 
         return get_rcs(
-            self.aircraft_type, self.get_aspect_angle_deg(rx, ry), with_scintillation
+            self.aircraft_type,
+            self.get_aspect_angle_deg(rx, ry),
+            with_scintillation,
+            freq_hz=freq_hz,
         )
 
     def __repr__(self) -> str:

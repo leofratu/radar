@@ -1,6 +1,39 @@
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 import numpy as np
+
+
+# Design-band reference for RAM / faceted stealth (X-band).
+_STEALTH_DESIGN_FREQ_HZ = 10.0e9
+
+
+def _mean_preserving_lognormal_db(sigma_db: float) -> float:
+    """
+    Draw a dB fluctuation whose linear multiplier has expectation 1.
+
+    For F = 10^(X/10) with X ~ N(mu, sigma^2):
+      E[F] = exp(mu * ln(10)/10 + 0.5 * (sigma * ln(10)/10)^2)
+    Set E[F] = 1 ⇒ mu = -0.5 * sigma^2 * ln(10) / 10.
+    """
+    mu = -0.5 * (sigma_db**2) * np.log(10.0) / 10.0
+    return float(np.random.normal(mu, sigma_db))
+
+
+def stealth_freq_rcs_scale(freq_hz: float) -> float:
+    """
+    Multiplier on tabulated stealth RCS vs radar frequency.
+
+    Faceted / RAM designs are tuned near X-band; at VHF/UHF wavelengths
+    the effective RCS rises roughly as (f_ref / f)^n. Conventional airframes
+    ignore this path (scale = 1).
+    """
+    if freq_hz is None or freq_hz <= 0.0:
+        return 1.0
+    f_ghz = freq_hz / 1e9
+    f_ref_ghz = _STEALTH_DESIGN_FREQ_HZ / 1e9
+    # Mild 1.2 power keeps VHF uplift large without exploding numerics.
+    scale = (f_ref_ghz / max(f_ghz, 0.05)) ** 1.2
+    return float(min(max(scale, 0.05), 400.0))
 
 
 @dataclass
@@ -47,31 +80,40 @@ class RCSProfile:
         """
         Apply radar cross-section scintillation (amplitude fading).
 
-        Swerling models:
-          SW1 — slow fader, correlated scan-to-scan (log-normal ±4 dB, clipped ±8 dB)
-          SW2 — fast fader, pulse-to-pulse decorrelated (log-normal ±3 dB)
-          SW3 — slow fader, chi-squared degree-4 (log-normal ±1.5 dB)
+        Classical Swerling power PDFs (mean-preserving):
+          SW1/SW2 — exponential (Rayleigh amplitude); scan- vs pulse-rate
+                    is a correlation detail outside this draw
+          SW3/SW4 — chi-squared degree-4 ≡ Gamma(k=2, θ=mean/2)
 
-        The original implementation used a one-sided exponential(5.8) which
-        always *subtracted* 5.8 dB on average, making marginal detections
-        impossible.  The corrected model preserves mean RCS.
+        Optional log-normal approximations (sw1_ln / sw2_ln / sw3_ln) use
+        a negative mean offset so E[linear multiplier] = 1.
         """
         base_rcs = self.rcs_at_aspect(aspect_angle_deg)
+        if base_rcs <= 0.0:
+            return 0.0
 
-        if fluctuation_model == "sw1":
-            # Symmetric log-normal, σ=4 dB, clipped to ±8 dB
-            fluctuation_db = np.random.normal(0, 4.0)
-            fluctuation_db = np.clip(fluctuation_db, -8.0, 8.0)
-            return base_rcs * (10 ** (fluctuation_db / 10.0))
-        elif fluctuation_model == "sw2":
-            fluctuation_db = np.random.normal(0, 3.0)
-            return base_rcs * (10 ** (fluctuation_db / 10.0))
-        elif fluctuation_model == "sw3":
-            fluctuation_db = np.random.normal(0, 1.5)
-            return base_rcs * (10 ** (fluctuation_db / 10.0))
-        else:
-            noise = np.random.normal(0, 3)
-            return base_rcs * (10 ** (noise / 10.0))
+        model = (fluctuation_model or "sw1").lower()
+
+        if model in ("sw1", "sw2"):
+            # Exponential power, mean = base_rcs
+            return float(np.random.exponential(base_rcs))
+        if model in ("sw3", "sw4"):
+            # Gamma(k=2, scale=base/2) has mean base_rcs
+            return float(np.random.gamma(2.0, base_rcs / 2.0))
+        if model == "sw1_ln":
+            db = _mean_preserving_lognormal_db(4.0)
+            db = float(np.clip(db, -12.0, 8.0))
+            return base_rcs * (10 ** (db / 10.0))
+        if model == "sw2_ln":
+            db = _mean_preserving_lognormal_db(3.0)
+            return base_rcs * (10 ** (db / 10.0))
+        if model == "sw3_ln":
+            db = _mean_preserving_lognormal_db(1.5)
+            return base_rcs * (10 ** (db / 10.0))
+
+        # Fallback: mild mean-preserving log-normal
+        db = _mean_preserving_lognormal_db(3.0)
+        return base_rcs * (10 ** (db / 10.0))
 
     def rcs_to_dbsm(self, rcs_m2: float) -> float:
         return 10 * np.log10(rcs_m2) if rcs_m2 > 0 else -999.0
@@ -273,17 +315,33 @@ ALL_AIRCRAFT.update(HELICOPTERS)
 
 
 def get_rcs(
-    aircraft_type: str, aspect_angle_deg: float = 0.0, with_scintillation: bool = True
+    aircraft_type: str,
+    aspect_angle_deg: float = 0.0,
+    with_scintillation: bool = True,
+    freq_hz: Optional[float] = None,
 ) -> float:
-    if aircraft_type.lower() not in ALL_AIRCRAFT:
+    """
+    Instantaneous RCS (m^2) for an aircraft type at the given aspect.
+
+    Signature is backward compatible: callers that omit freq_hz keep the
+    tabulated aspect RCS. When freq_hz is set, stealth types receive a
+    wavelength-dependent scale (higher RCS at VHF/UHF).
+    """
+    key = aircraft_type.lower()
+    if key not in ALL_AIRCRAFT:
         raise ValueError(f"Unknown aircraft type: {aircraft_type}")
 
-    profile = ALL_AIRCRAFT[aircraft_type.lower()]
+    profile = ALL_AIRCRAFT[key]
 
     if with_scintillation:
-        return profile.rcs_with_scintillation(aspect_angle_deg)
+        rcs = profile.rcs_with_scintillation(aspect_angle_deg)
     else:
-        return profile.rcs_at_aspect(aspect_angle_deg)
+        rcs = profile.rcs_at_aspect(aspect_angle_deg)
+
+    if freq_hz is not None and key in STEALTH_AIRCRAFT:
+        rcs *= stealth_freq_rcs_scale(freq_hz)
+
+    return float(rcs)
 
 
 def list_aircraft() -> list:

@@ -47,13 +47,19 @@ class Antenna:
     def beam_intersects_target(
         self, antenna_az_deg: float, target_az_deg: float, target_el_deg: float = 0.0
     ) -> Tuple[bool, float]:
+        """Half-power beam gate + Gaussian mainlobe gain (consistent pattern).
+
+        gain_at_angle expects absolute elevation (applies tilt internally);
+        do not pre-subtract tilt or the pattern peaks off-boresight.
+        """
         az_diff = self._angle_difference(antenna_az_deg, target_az_deg)
-        el_diff = abs(target_el_deg - self.tilt_deg)
+        el_off = abs(target_el_deg - self.tilt_deg)
         az_in_beam = az_diff <= self.beamwidth_az_deg / 2.0
-        el_in_beam = el_diff <= self.beamwidth_el_deg / 2.0
+        el_in_beam = el_off <= self.beamwidth_el_deg / 2.0
 
         if az_in_beam and el_in_beam:
-            gain = self.gain_at_angle(az_diff, el_diff)
+            # Pass absolute elevation so gain_at_angle applies tilt once
+            gain = self.gain_at_angle(az_diff, target_el_deg)
             return True, gain
         return False, 0.0
 

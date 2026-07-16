@@ -1,24 +1,29 @@
-from typing import List, Dict, Tuple, Optional
-import numpy as np
+from typing import List, Dict, Optional
 import math
 import time
 
 
 class PPIDisplay:
-    def __init__(self, range_nm: float = 200.0, num_range_rings: int = 4):
+    def __init__(self, range_nm: float = 100.0, num_range_rings: int = 4):
         self.range_nm = range_nm
         self.range_scale_nm = range_nm
         self.num_range_rings = num_range_rings
         self.sweep_angle_deg = 0.0
-        self.phosphor_persistence_sec = 8.0
+        # Persistence in *simulation* seconds (not wall clock) so time_scale
+        # does not wipe the scope every few real frames.
+        # One search rev is 10s sim; keep paints for >1 rev so tracks stick.
+        self.phosphor_persistence_sec = 18.0
         self.hits: List[Dict] = []
         self.gain_pct = 80
         self.mti_enabled = False
+        self._clock_s: float = 0.0
+
+    def set_sim_time(self, sim_time_s: float) -> None:
+        self._clock_s = sim_time_s
 
     def add_hit(
         self, range_m: float, bearing_deg: float, snr_db: float, target_id: int = None
     ):
-        now = time.time()
         brightness_char = self._snr_to_char(snr_db)
         self.hits.append(
             {
@@ -26,7 +31,7 @@ class PPIDisplay:
                 "bearing_deg": bearing_deg,
                 "snr_db": snr_db,
                 "brightness": brightness_char,
-                "timestamp": now,
+                "timestamp": self._clock_s,
                 "target_id": target_id,
             }
         )
@@ -45,12 +50,12 @@ class PPIDisplay:
         else:
             return "█"
 
-    def _clear_old_hits(self):
-        now = time.time()
+    def _clear_old_hits(self, now: Optional[float] = None):
+        clock = self._clock_s if now is None else now
         self.hits = [
             h
             for h in self.hits
-            if (now - h["timestamp"]) < self.phosphor_persistence_sec
+            if (clock - h["timestamp"]) < self.phosphor_persistence_sec
         ]
 
     def set_range(self, range_nm: float):

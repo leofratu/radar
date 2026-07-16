@@ -26,20 +26,30 @@ def radar_equation_db(
     range_m: float,
     losses_db: float = 0.0,
 ) -> dict:
+    """Monostatic radar equation in dB (matches linear form in core.radar).
+
+    Pr = Pt * G^2 * λ^2 * σ / ((4π)^3 * R^4 * L)
+    """
+    range_m = max(float(range_m), 1.0)
     wavelength_m = SPEED_OF_LIGHT / frequency_hz
-    wavelength_m2 = wavelength_m**2
 
-    peak_power_dbw = 10 * np.log10(peak_power_w)
+    peak_power_dbw = 10 * np.log10(max(peak_power_w, 1e-30))
     rcs_dbsm = 10 * np.log10(rcs_m2) if rcs_m2 > 0 else -999.0
+    wavelength_db = 10 * np.log10(wavelength_m**2)
+    # 10*log10((4π)^3) ≈ 32.976 dB
+    four_pi_cubed_db = 30.0 * np.log10(4.0 * np.pi)
+    range_db = 40.0 * np.log10(range_m)
 
+    # Equivalent two-way free-space factor for diagnostics
     two_way_loss_db = two_way_path_loss_db(range_m, frequency_hz)
 
     received_power_dbw = (
         peak_power_dbw
-        + 2 * gain_db
-        + wavelength_m2
+        + 2.0 * gain_db
+        + wavelength_db
         + rcs_dbsm
-        - two_way_loss_db
+        - four_pi_cubed_db
+        - range_db
         - losses_db
     )
 
@@ -74,16 +84,22 @@ def atmospheric_attenuation_db(
     return rate_db_per_km * range_km * 2
 
 
-def horizon_range_nm(antenna_height_ft: float, target_height_ft: float) -> float:
-    d1 = 1.17 * np.sqrt(antenna_height_ft)
-    d2 = 1.17 * np.sqrt(target_height_ft)
-    return d1 + d2
-
-
 def horizon_range_m(antenna_height_m: float, target_height_m: float) -> float:
-    antenna_ft = antenna_height_m * 3.28084
-    target_ft = target_height_m * 3.28084
-    return horizon_range_nm(antenna_ft, target_ft) * NAUTICAL_MILE_M
+    """Geometric radio horizon under 4/3-Earth refraction (meters).
+
+    d = sqrt(2 R_eff h + h^2) for each terminal; R_eff = (4/3) R_earth.
+    """
+    h1 = max(0.0, float(antenna_height_m))
+    h2 = max(0.0, float(target_height_m))
+    re = EARTH_EFFECTIVE_RADIUS_M
+    return float(np.sqrt(2.0 * re * h1 + h1 * h1) + np.sqrt(2.0 * re * h2 + h2 * h2))
+
+
+def horizon_range_nm(antenna_height_ft: float, target_height_ft: float) -> float:
+    """Radio horizon in NM; heights in feet (4/3-Earth, same geometry as meters)."""
+    h1_m = max(0.0, float(antenna_height_ft)) / 3.28084
+    h2_m = max(0.0, float(target_height_ft)) / 3.28084
+    return horizon_range_m(h1_m, h2_m) / NAUTICAL_MILE_M
 
 
 def refraction_correction(angle_deg: float, range_m: float) -> float:

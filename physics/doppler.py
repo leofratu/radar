@@ -19,18 +19,27 @@ def mti_response_factor(
     prf_hz: float,
     num_cancellers: int = 1,
 ) -> float:
+    """Power response of an n-pulse MTI canceller vs radial speed.
+
+    Classic shape: |sin(π v / v_blind)|^{2n} with v_blind = λ·PRF/2.
+    Continuous and smooth through blind speeds; finite null floor (~40 dB)
+    models imperfect cancellation so the response never hard-zeros.
+    """
+    if wavelength_m <= 0.0 or prf_hz <= 0.0:
+        return 1.0
+
     blind_velocity = wavelength_m * prf_hz / 2.0
+    if blind_velocity <= 0.0:
+        return 1.0
 
-    normalized_velocity = (radial_velocity_ms / blind_velocity) % 1.0
+    n = max(1, int(num_cancellers))
+    # sin(π v/v_b) is already periodic; no need for modular fold
+    single_cancel = np.sin(np.pi * (radial_velocity_ms / blind_velocity)) ** 2
+    resp = float(single_cancel**n)
 
-    single_cancel = np.sin(np.pi * normalized_velocity) ** 2
-
-    if num_cancellers == 1:
-        return single_cancel
-    elif num_cancellers == 2:
-        return single_cancel**2
-    else:
-        return single_cancel**num_cancellers
+    # ~40 dB null floor — real MTI never reaches exact zero
+    null_floor = 1e-4
+    return null_floor + (1.0 - null_floor) * resp
 
 
 def blind_velocities(wavelength_m: float, prf_hz: float, max_order: int = 5) -> list:
@@ -89,8 +98,9 @@ class MTIProcessor:
         )
 
     def is_blind_velocity(self, velocity_ms: float, tolerance_ms: float = 5.0) -> bool:
-        normalized = velocity_ms / self.blind_velocity
-        nearest_blind = round(normalized) * self.blind_velocity
+        if self.blind_velocity <= 0.0:
+            return False
+        nearest_blind = round(velocity_ms / self.blind_velocity) * self.blind_velocity
         return abs(velocity_ms - nearest_blind) < tolerance_ms
 
 

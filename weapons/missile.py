@@ -119,7 +119,7 @@ MISSILE_VARIANTS: Dict[str, MissileVariant] = {
 class ARHSeeker:
     """
     Active Radar Homing seeker head (Ku-band, ~15 GHz).
-    Calculates its own monostatic radar equation each update.
+    Monostatic radar equation: Pr ∝ Pt·G²·λ²·σ / ((4π)³·R⁴·L) — two-way R⁴.
     """
 
     FREQ_HZ = 15.0e9
@@ -131,6 +131,10 @@ class ARHSeeker:
     PITBULL_RANGE_M = 15_000.0
     LOCK_THRESHOLD_DB = 10.0
     FIELD_OF_VIEW_DEG = 35.0
+    # Doppler gate width for chaff discrimination (m/s radial). Chaff is nearly
+    # stationary; aircraft closing rates are hundreds of m/s — reject returns
+    # whose radial rate falls inside this notch relative to expected closing.
+    CHAFF_DOPPLER_GATE_MS = 40.0
 
     def __init__(self, variant: MissileVariant):
         self.variant = variant
@@ -152,15 +156,18 @@ class ARHSeeker:
     def compute_snr(
         self, range_m: float, target_rcs_m2: float, extra_noise_w: float = 0.0
     ) -> float:
+        """Monostatic SNR with explicit R⁴ range dependence."""
         if range_m < 1.0:
             range_m = 1.0
+        # Two-way free-space: power falls as R⁴ (range_m**4 in denominator).
+        r4 = range_m * range_m * range_m * range_m
         num = (
             self.peak_power_w
             * self.gain_linear**2
             * self.wavelength_m**2
             * target_rcs_m2
         )
-        den = (4 * math.pi) ** 3 * range_m**4 * self.losses_linear
+        den = (4 * math.pi) ** 3 * r4 * self.losses_linear
         pr = num / den
         n = self.noise_power_w + extra_noise_w
         if n <= 0 or pr <= 0:
@@ -177,6 +184,42 @@ class ARHSeeker:
         dot = max(-1.0, min(1.0, dot))
         self.look_angle_deg = math.degrees(math.acos(dot))
         return self.look_angle_deg <= self.fov_deg / 2.0
+
+    def chaff_confusion_factor(
+        self, target_rcs_m2: float, chaff_rcs_m2: float, closing_vel_ms: float
+    ) -> float:
+        """
+        Return guidance_quality ∈ (0, 1] under chaff.
+
+        Large RCS alone is not enough: chaff has ~zero radial velocity while the
+        aircraft closes at hundreds of m/s. A Doppler velocity gate rejects the
+        cloud when |Vc| exceeds CHAFF_DOPPLER_GATE_MS; residual confusion scales
+        with how much chaff still leaks into that gate.
+        """
+        if chaff_rcs_m2 <= 0.0 or target_rcs_m2 <= 0.0:
+            return 1.0
+        if chaff_rcs_m2 < target_rcs_m2 * 2.0:
+            return 1.0
+        gate = self.CHAFF_DOPPLER_GATE_MS
+        # 0 at beam aspect, →1 once |Vc| is several gates wide (hard reject).
+        # Use 3×gate for full discrimination so 500 m/s closing is clean.
+        doppler_reject = min(1.0, abs(closing_vel_ms) / max(3.0 * gate, 1.0))
+        if doppler_reject >= 0.95:
+            # Velocity gate isolates aircraft return from stationary chaff.
+            return 1.0
+        # Residual chaff power that leaks into the velocity gate.
+        leak = (1.0 - doppler_reject) ** 2
+        apparent_chaff = chaff_rcs_m2 * leak
+        if apparent_chaff <= target_rcs_m2:
+            return 0.9 + 0.1 * doppler_reject
+        ratio = apparent_chaff / max(target_rcs_m2, 1e-6)
+        # Soft degradation when chaff still competes inside the gate.
+        if ratio > 5.0:
+            return 0.30 + 0.40 * doppler_reject
+        if ratio > 2.0:
+            t = (ratio - 2.0) / 3.0
+            return 0.80 - 0.35 * t + 0.20 * doppler_reject
+        return 0.90 + 0.05 * doppler_reject
 
 
 # ──────────────────────────────────────────────────────────────
@@ -196,8 +239,17 @@ class Missile:
     BOOST_TIME_S = 3.0
     THRUST_N = 120_000.0
     BURN_TIME_S = 22.0
+    # Base Cd at subsonic; rises mildly with dynamic pressure / compressibility.
     DRAG_COEFF = 0.30
     BODY_AREA_M2 = 0.10
+    # Induced-drag / energy-bleed fraction: lateral PN load bleeds speed as
+    # ≈ k · |a_lat|² / V (simplified induced-drag model).
+    INDUCED_DRAG_K = 0.12
+    # Simple loft: bias boost trajectory upward for long-range shots so the
+    # missile climbs into thinner air (lower q) before diving on the target.
+    LOFT_RANGE_M = 25_000.0
+    LOFT_PEAK_Z_M = 12_000.0
+    LOFT_BIAS = 0.35
     MAX_G = 35.0
     NAV_RATIO = 4.0
     FUZE_RANGE_M = 35.0
@@ -233,6 +285,10 @@ class Missile:
         # so the high-thrust motor accelerates the missile in the right direction
         # before PN guidance takes over.  Set on first update() call.
         self._boost_dir: Optional[Vector3] = None
+        # Horizontal range to target at launch (for loft envelope).
+        self._launch_range_m: float = 0.0
+        # Last PN lateral accel magnitude (m/s²) for energy-bleed bookkeeping.
+        self._last_lat_accel: float = 0.0
 
     def speed(self) -> float:
         return math.sqrt(self.vx_ms**2 + self.vy_ms**2 + self.vz_ms**2)
@@ -273,8 +329,22 @@ class Missile:
         # Compute launch-LOS boost direction once, on first update
         if self._boost_dir is None:
             bdx, bdy, bdz = tx - self.x_m, ty - self.y_m, tz - self.z_m
+            horiz = math.sqrt(bdx**2 + bdy**2)
+            self._launch_range_m = max(horiz, 1.0)
             bd = max(1.0, math.sqrt(bdx**2 + bdy**2 + bdz**2))
-            self._boost_dir = (bdx / bd, bdy / bd, bdz / bd)
+            bx, by, bz = bdx / bd, bdy / bd, bdz / bd
+            # Simple loft envelope: for long-range shots, bias boost upward so
+            # the missile spends more time at lower dynamic pressure.
+            if self._launch_range_m > self.LOFT_RANGE_M:
+                loft_frac = min(
+                    1.0,
+                    (self._launch_range_m - self.LOFT_RANGE_M)
+                    / max(self.variant.max_launch_range_m - self.LOFT_RANGE_M, 1.0),
+                )
+                bz = bz + self.LOFT_BIAS * loft_frac
+                bn = max(1e-6, math.sqrt(bx * bx + by * by + bz * bz))
+                bx, by, bz = bx / bn, by / bn, bz / bn
+            self._boost_dir = (bx, by, bz)
 
         dx = tx - self.x_m
         dy = ty - self.y_m
@@ -306,7 +376,6 @@ class Missile:
                 self._seeker_fail_frames = 0
 
         if self.state == "PITBULL":
-            eff_rcs = target_rcs_m2
             los = (dx / dist, dy / dist, dz / dist)
             self._last_los = los
             if not self.seeker.target_in_fov(self.velocity_unit_vector(), los):
@@ -317,12 +386,15 @@ class Missile:
             else:
                 self._seeker_fail_frames = 0
             self.seeker_look_angle_deg = self.seeker.look_angle_deg
-            # Chaff confusion: if chaff RCS >> target, seeker may track chaff
-            if chaff_rcs_m2 > eff_rcs * 5 and chaff_rcs_m2 > 0:
-                eff_rcs = chaff_rcs_m2
-                self.guidance_quality = 0.35
-            else:
-                self.guidance_quality = 1.0
+            # Chaff discrimination via RCS ratio + Doppler gate (chaff ≈ 0 radial).
+            self.guidance_quality = self.seeker.chaff_confusion_factor(
+                target_rcs_m2, chaff_rcs_m2, closing_vel
+            )
+            eff_rcs = target_rcs_m2
+            if self.guidance_quality < 0.5 and chaff_rcs_m2 > target_rcs_m2:
+                # Partial pull toward chaff RCS when discrimination fails.
+                blend = 1.0 - self.guidance_quality
+                eff_rcs = target_rcs_m2 * (1.0 - blend) + chaff_rcs_m2 * blend
             att_f = 10 ** (-weather_att_db / 10.0)
             snr = self.seeker.compute_snr(dist, eff_rcs * att_f, extra_jammer_noise_w)
             self.seeker_snr_db = snr
@@ -388,6 +460,10 @@ class Missile:
             wz = (dx * dvy - dy * dvx) / sd**2
             omega = math.sqrt(wx**2 + wy**2 + wz**2)
 
+            vhat_x = self.vx_ms / spd
+            vhat_y = self.vy_ms / spd
+            vhat_z = self.vz_ms / spd
+
             if self.flight_time_s < 2.0 or spd < 200.0:
                 # Pure-pursuit phase (first 2s or below 200 m/s airspeed).
                 # Steer lateral acceleration directly toward target.
@@ -397,38 +473,66 @@ class Missile:
                 pursuit_ay = ly * self.variant.max_g * 9.81
                 pursuit_az = lz * self.variant.max_g * 9.81
                 # Project out the component along velocity (no reverse thrust)
-                vhat_x = self.vx_ms / spd
-                vhat_y = self.vy_ms / spd
-                vhat_z = self.vz_ms / spd
                 dot = pursuit_ax * vhat_x + pursuit_ay * vhat_y + pursuit_az * vhat_z
                 ax = pursuit_ax - dot * vhat_x
                 ay = pursuit_ay - dot * vhat_y
                 az_cmd = pursuit_az - dot * vhat_z
             else:
                 # True Proportional Navigation:
-                #   a_cmd = N * Vc * ω_LOS
-                # where:
-                #   N    = navigation ratio (dimensionless, typically 3-5)
-                #   Vc   = closing speed (m/s)  — floored to 100 m/s to prevent
-                #          near-zero commands during slow approach phase
-                #   ω_LOS = LOS rotation rate vector (rad/s)
-                #          = (r × v_rel) / |r|²  (cross-product form)
-                # The command direction is perpendicular to LOS in the ω plane.
+                #   a_cmd = N * Vc * (ω_LOS × û_LOS)
+                # Direction is perpendicular to LOS; then re-projected
+                # perpendicular to velocity so only lateral load is applied
+                # (no axial thrust from the guidance loop).
                 closing_speed = max(abs(sv), 100.0)
                 effective_nav = self.variant.nav_ratio * self.guidance_quality
                 ax = effective_nav * closing_speed * (wy * lz - wz * ly)
                 ay = effective_nav * closing_speed * (wz * lx - wx * lz)
                 az_cmd = effective_nav * closing_speed * (wx * ly - wy * lx)
+                # Enforce a_lat ⟂ velocity (energy-preserving guidance frame).
+                along = ax * vhat_x + ay * vhat_y + az_cmd * vhat_z
+                ax -= along * vhat_x
+                ay -= along * vhat_y
+                az_cmd -= along * vhat_z
+
+            # Midcourse loft bias: while still above pitbull range and lofting
+            # a long-range shot, add a small upward lateral component so the
+            # trajectory peaks near LOFT_PEAK_Z_M then dives.
+            if (
+                self._launch_range_m > self.LOFT_RANGE_M
+                and dist > self.variant.pitbull_range_m
+                and self.flight_time_s > self.variant.boost_time_s
+            ):
+                peak = self.LOFT_PEAK_Z_M
+                # Climb if below peak; gentle dive bias once above.
+                loft_err = (peak - self.z_m) / max(peak, 1.0)
+                loft_a = loft_err * 2.5 * 9.81 * self.guidance_quality
+                # Apply loft purely as vertical lateral (project off velocity).
+                ax += 0.0
+                ay += 0.0
+                az_cmd += loft_a
+                along_l = ax * vhat_x + ay * vhat_y + az_cmd * vhat_z
+                ax -= along_l * vhat_x
+                ay -= along_l * vhat_y
+                az_cmd -= along_l * vhat_z
 
             cmd = math.sqrt(ax**2 + ay**2 + az_cmd**2)
-            max_accel = self.variant.max_g * 9.81 * self.guidance_quality
+            # Structural / aero limit scales mildly with dynamic pressure so
+            # high-altitude low-q flight has less available turn rate.
+            rho = 1.225 * math.exp(-max(self.z_m, 0.0) / 8500.0)
+            q_dyn = 0.5 * rho * spd * spd  # Pa
+            q_ref = 0.5 * 1.225 * (800.0**2)  # ~sea-level, 800 m/s ref
+            q_factor = min(1.0, max(0.35, math.sqrt(q_dyn / max(q_ref, 1.0))))
+            max_accel = self.variant.max_g * 9.81 * self.guidance_quality * q_factor
             if cmd > max_accel and cmd > 0:
                 s = max_accel / cmd
                 ax *= s
                 ay *= s
                 az_cmd *= s
 
-            # Thrust: high-thrust boost toward LOS for first 3s, then sustain
+            lat_accel = math.sqrt(ax**2 + ay**2 + az_cmd**2)
+            self._last_lat_accel = lat_accel
+
+            # Thrust: high-thrust boost toward (lofted) launch LOS, then sustain
             if self.flight_time_s < self.variant.burn_time_s:
                 if (
                     self.flight_time_s < self.variant.boost_time_s
@@ -441,18 +545,21 @@ class Missile:
                     az_cmd += ta * bz
                 else:
                     ta = self.variant.sustain_thrust_n / self.variant.mass_kg
-                    ax += ta * (self.vx_ms / spd)
-                    ay += ta * (self.vy_ms / spd)
-                    az_cmd += ta * (self.vz_ms / spd)
+                    ax += ta * vhat_x
+                    ay += ta * vhat_y
+                    az_cmd += ta * vhat_z
 
-            # Aerodynamic drag
-            rho = 1.225 * math.exp(-self.z_m / 8500.0)
-            drag = (
-                0.5 * rho * spd**2 * self.DRAG_COEFF * self.BODY_AREA_M2 / self.variant.mass_kg
-            )
-            ax -= drag * (self.vx_ms / spd)
-            ay -= drag * (self.vy_ms / spd)
-            az_cmd -= drag * (self.vz_ms / spd)
+            # Parasite drag from dynamic pressure: D/m = q · Cd · S / m
+            # Cd rises gently with Mach-proxy (q) for compressibility.
+            cd = self.DRAG_COEFF * (1.0 + 0.15 * min(q_dyn / max(q_ref, 1.0), 3.0))
+            drag_acc = q_dyn * cd * self.BODY_AREA_M2 / self.variant.mass_kg
+            # Induced / maneuvering energy bleed: lateral load costs speed.
+            # a_bleed along -vhat ≈ k · |a_lat|² / V
+            bleed = self.INDUCED_DRAG_K * (lat_accel * lat_accel) / max(spd, 50.0)
+            total_drag = drag_acc + bleed
+            ax -= total_drag * vhat_x
+            ay -= total_drag * vhat_y
+            az_cmd -= total_drag * vhat_z
             az_cmd -= 9.81  # gravity
 
             self.vx_ms += ax * sub_dt
@@ -474,9 +581,18 @@ class Missile:
 #  Anti-Radiation Missile (ARM)  – enemy weapon
 # ──────────────────────────────────────────────────────────────
 class AntiRadiationMissile:
+    """
+    Passive RF-homing ARM. When the emitter shuts down, the seeker coasts on
+    last known bearing for COAST_TIME_S before going BLIND (memory-mode).
+    """
+
     SPEED_MS = 700.0
     FUZE_RANGE_M = 20.0
     LETHAL_RAD_M = 50.0
+    # Memory / coast after emitter dropout (seconds of ballistic fly-out).
+    COAST_TIME_S = 8.0
+    # Mild speed bleed while coasting (no mid-course energy management).
+    COAST_DRAG_PER_S = 0.02
 
     def __init__(
         self, arm_id: int, pos: Position3, heading_deg: float
@@ -489,25 +605,62 @@ class AntiRadiationMissile:
         self.vy_ms = spd * math.cos(hr)
         self.vz_ms = 0.0
         self.state = "HOMING"
+        self._coast_time_s = 0.0
+        self._last_emit_pos: Optional[Position3] = None
 
     def update(
         self, dt: float, radar_emitting: bool, radar_pos: Position3
     ):
         if self.state in ("DETONATED", "MISSED", "BLIND"):
             return
-        if not radar_emitting:
+
+        if radar_emitting:
+            self._coast_time_s = 0.0
+            self._last_emit_pos = radar_pos
+            if self.state == "COAST":
+                self.state = "HOMING"
+            tx, ty, _ = radar_pos
+            dx = tx - self.x_m
+            dy = ty - self.y_m
+            dist = math.sqrt(dx**2 + dy**2)
+            if dist < self.FUZE_RANGE_M:
+                self.state = "DETONATED"
+                return
+            if dist > 1.0:
+                self.vx_ms = self.SPEED_MS * (dx / dist)
+                self.vy_ms = self.SPEED_MS * (dy / dist)
+            self.x_m += self.vx_ms * dt
+            self.y_m += self.vy_ms * dt
+            return
+
+        # Emitter off — memory coast on last heading / last known fix.
+        self.state = "COAST"
+        self._coast_time_s += dt
+        if self._coast_time_s > self.COAST_TIME_S:
             self.state = "BLIND"
             return
-        tx, ty, _ = radar_pos
-        dx = tx - self.x_m
-        dy = ty - self.y_m
-        dist = math.sqrt(dx**2 + dy**2)
-        if dist < self.FUZE_RANGE_M:
-            self.state = "DETONATED"
-            return
-        if dist > 1.0:
-            self.vx_ms = self.SPEED_MS * (dx / dist)
-            self.vy_ms = self.SPEED_MS * (dy / dist)
+
+        # Prefer last known emitter position if available; else pure ballistic.
+        if self._last_emit_pos is not None:
+            tx, ty, _ = self._last_emit_pos
+            dx = tx - self.x_m
+            dy = ty - self.y_m
+            dist = math.sqrt(dx**2 + dy**2)
+            if dist < self.FUZE_RANGE_M:
+                # Still lethal if memory brings it over the site.
+                self.state = "DETONATED"
+                return
+            if dist > 1.0:
+                # Soft re-aim toward last fix (memory PN-lite), hold speed.
+                spd = math.sqrt(self.vx_ms**2 + self.vy_ms**2)
+                spd = max(spd * (1.0 - self.COAST_DRAG_PER_S * dt), 200.0)
+                self.vx_ms = spd * (dx / dist)
+                self.vy_ms = spd * (dy / dist)
+        else:
+            # No fix ever acquired — pure coast with mild drag.
+            self.vx_ms *= max(0.0, 1.0 - self.COAST_DRAG_PER_S * dt)
+            self.vy_ms *= max(0.0, 1.0 - self.COAST_DRAG_PER_S * dt)
+
         self.x_m += self.vx_ms * dt
         self.y_m += self.vy_ms * dt
 
@@ -635,6 +788,7 @@ class WeaponsManager:
         done = []
         for aid, arm in list(self.arms.items()):
             arm.update(dt, radar_emitting, radar_pos)
+            # COAST is still in-flight (memory mode); only terminal states finish.
             if arm.state in ("DETONATED", "MISSED", "BLIND"):
                 done.append(aid)
         return done
